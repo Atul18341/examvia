@@ -34,7 +34,7 @@ export function detectQuestionResponses(
   const allBubbles = getQuestionBubbleGeometry(qCount, W, H, activeGridRoi);
   const byQuestion = new Map<
     number,
-    { opt: OptionLetter; cx: number; cy: number; r: number }[]
+    { opt: OptionLetter; cx: number; cy: number; r: number; rowWhitespaceX: number }[]
   >();
 
   for (const b of allBubbles) {
@@ -46,8 +46,33 @@ export function detectQuestionResponses(
       cx: b.cx,
       cy: b.cy,
       r: b.r,
+      rowWhitespaceX: b.rowWhitespaceX,
     });
   }
+
+  const measureDiskFill = (cx: number, cy: number, r: number, inkCutoff: number): number => {
+    let darkPixels = 0;
+    let totalPixels = 0;
+    const rSq = r * r;
+    const ix = Math.round(cx);
+    const iy = Math.round(cy);
+
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx * dx + dy * dy <= rSq) {
+          const px = ix + dx;
+          const py = iy + dy;
+          if (px >= 0 && px < W && py >= 0 && py < H) {
+            totalPixels++;
+            if (gray[py * W + px] < inkCutoff) {
+              darkPixels++;
+            }
+          }
+        }
+      }
+    }
+    return totalPixels > 0 ? darkPixels / totalPixels : 0;
+  };
 
   const results: QuestionResponseResult[] = [];
 
@@ -58,55 +83,50 @@ export function detectQuestionResponses(
     if (qBubbles.length === 4) {
       let bgSum = 0;
       let bgCount = 0;
+      const wsX = Math.max(0, Math.min(W - 1, Math.round(qBubbles[0].rowWhitespaceX)));
+      const centerY = Math.round(qBubbles[0].cy);
       const r = qBubbles[0].r;
-      const sampleY = Math.max(0, Math.round(qBubbles[0].cy - r - 2));
 
-      const minRowX = Math.max(0, Math.round(qBubbles[0].cx - r));
-      const maxRowX = Math.min(W - 1, Math.round(qBubbles[3].cx + r));
-      for (let px = minRowX; px <= maxRowX; px++) {
-        const lum = gray[sampleY * W + px];
-        if (lum > 140) {
-          bgSum += lum;
-          bgCount++;
-        }
-      }
-      const localPaperLum = bgCount > 0 ? bgSum / bgCount : 235;
-      const inkCutoff = localPaperLum * 0.68;
-
-      for (const b of qBubbles) {
-        let darkPixels = 0;
-        let totalPixels = 0;
-        const rSq = b.r * b.r;
-        const centerX = Math.round(b.cx);
-        const centerY = Math.round(b.cy);
-
-        for (let dy = -b.r; dy <= b.r; dy++) {
-          for (let dx = -b.r; dx <= b.r; dx++) {
-            if (dx * dx + dy * dy <= rSq) {
-              const px = centerX + dx;
-              const py = centerY + dy;
-              if (px >= 0 && px < W && py >= 0 && py < H) {
-                totalPixels++;
-                if (gray[py * W + px] < inkCutoff) {
-                  darkPixels++;
-                }
-              }
-            }
+      for (let dy = -r; dy <= r; dy++) {
+        const py = centerY + dy;
+        if (py >= 0 && py < H) {
+          const lum = gray[py * W + wsX];
+          if (lum > 140) {
+            bgSum += lum;
+            bgCount++;
           }
         }
+      }
+      const localPaperLum = bgCount > 0 ? bgSum / bgCount : 240;
+      const inkCutoff = localPaperLum * 0.74;
 
-        ratios[b.opt] = totalPixels > 0 ? darkPixels / totalPixels : 0;
+      const jitterStep = Math.max(1, Math.round(r * 0.35));
+      const offsets = [0, -jitterStep, jitterStep];
+
+      for (const b of qBubbles) {
+        let bestFill = 0;
+        for (const oy of offsets) {
+          for (const ox of offsets) {
+            const fill = measureDiskFill(b.cx + ox, b.cy + oy, b.r, inkCutoff);
+            if (fill > bestFill) bestFill = fill;
+          }
+        }
+        ratios[b.opt] = bestFill;
       }
     }
 
     const sorted = [...OPTIONS].sort((a, b) => ratios[b] - ratios[a]);
     const topOpt = sorted[0];
     const secondOpt = sorted[1];
+    const baselineOpt = sorted[3];
+
     const topFill = ratios[topOpt];
     const secondFill = ratios[secondOpt];
+    const baselineFill = ratios[baselineOpt];
 
-    const ABS_FILL_THRESHOLD = 0.36;
-    const REL_MARGIN_THRESHOLD = 0.11;
+    const ABS_FILL_THRESHOLD = 0.34;
+    const CONTRAST_OVER_EMPTY = 0.14;
+    const REL_MARGIN_THRESHOLD = 0.10;
 
     let selectedOption: QuestionStatus = 'BLANK';
     if (
@@ -115,7 +135,11 @@ export function detectQuestionResponses(
       topFill - secondFill < REL_MARGIN_THRESHOLD
     ) {
       selectedOption = 'MULTIPLE';
-    } else if (topFill >= ABS_FILL_THRESHOLD && topFill - secondFill >= REL_MARGIN_THRESHOLD) {
+    } else if (
+      topFill >= ABS_FILL_THRESHOLD &&
+      topFill - baselineFill >= CONTRAST_OVER_EMPTY &&
+      topFill - secondFill >= REL_MARGIN_THRESHOLD
+    ) {
       selectedOption = topOpt;
     }
 
@@ -306,6 +330,7 @@ export function drawWarpedAnnotations(
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, width, height);
 
+  // 1. Booklet ROI Box
   const rx = roi.x * width;
   const ry = roi.y * height;
   const rw = roi.w * width;
@@ -328,7 +353,8 @@ export function drawWarpedAnnotations(
   const activeSet = bOverride ?? bResult?.detectedSet ?? '?';
   ctx.fillText(`BOOKLET [${activeSet}]`, rx + rw / 2, ry - 11);
 
-  const bubbleCenterY = ry + rh * 0.44;
+  const centerRatioY = bResult?.detectedCenterYNorm ?? 0.54;
+  const bubbleCenterY = ry + rh * centerRatioY;
   const bubbleRadius = Math.max(6, rw * 0.062);
 
   OPTIONS.forEach((opt, idx) => {
@@ -347,6 +373,33 @@ export function drawWarpedAnnotations(
     }
   });
 
+  // 2. Response Grid ROI Frame + Bottom-Right Resize Handle
+  const gx = activeGridRoi.x * width;
+  const gy = activeGridRoi.y * height;
+  const gw = activeGridRoi.w * width;
+  const gh = activeGridRoi.h * height;
+
+  ctx.strokeStyle = 'rgba(99, 102, 241, 0.75)';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 4]);
+  ctx.strokeRect(gx, gy, gw, gh);
+  ctx.setLineDash([]);
+
+  ctx.fillStyle = 'rgba(79, 70, 229, 0.9)';
+  ctx.fillRect(gx, gy - 18, 125, 18);
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 10px sans-serif';
+  ctx.textAlign = 'center';
+  ctx.fillText('GRID ROI (DRAG)', gx + 62, gy - 9);
+
+  const handleSize = 18;
+  ctx.fillStyle = '#4f46e5';
+  ctx.fillRect(gx + gw - handleSize, gy + gh - handleSize, handleSize, handleSize);
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(gx + gw - handleSize, gy + gh - handleSize, handleSize, handleSize);
+
+  // 3. Question Response Bubble Rings
   if (renderBubbles && responses.length > 0) {
     const responseMap = new Map<number, QuestionResponseResult>();
     responses.forEach((r) => responseMap.set(r.questionNumber, r));
@@ -358,7 +411,7 @@ export function drawWarpedAnnotations(
 
       const isMarkedOption = res.selectedOption === b.option;
       const isMultipleBubble =
-        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] >= 0.36;
+        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] >= 0.34;
       const isCorrectHint =
         revealGrading && res.correctOption === b.option && res.isCorrect === false;
 
@@ -395,7 +448,7 @@ export function drawWarpedAnnotations(
       } else {
         ctx.beginPath();
         ctx.arc(b.cx, b.cy, b.r, 0, Math.PI * 2);
-        ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.42)';
         ctx.lineWidth = 1;
         ctx.stroke();
       }

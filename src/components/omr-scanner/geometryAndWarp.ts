@@ -313,6 +313,70 @@ export function warpPerspective(
   dstCtx.putImageData(dstData, 0, 0);
 }
 
+/**
+ * Auto-calibrate booklet ROI and response grid ROI from the dark meta bar row
+ */
+export function autoDetectLayoutBoundsFromMetaBar(
+  warpedCanvas: HTMLCanvasElement
+): { grid: NormalizedRect; booklet: NormalizedRect } | null {
+  const ctx = warpedCanvas.getContext('2d')!;
+  const W = warpedCanvas.width;
+  const H = warpedCanvas.height;
+  const imgData = ctx.getImageData(0, 0, W, H).data;
+
+  const startY = Math.floor(H * 0.18);
+  const endY = Math.floor(H * 0.32);
+  const sampleStartX = Math.floor(W * 0.05);
+  const sampleEndX = Math.floor(W * 0.95);
+  const sampleSpan = sampleEndX - sampleStartX;
+
+  let metaBarTopY = -1;
+  let metaBarBottomY = -1;
+  let inMetaBar = false;
+
+  for (let y = startY; y <= endY; y++) {
+    let darkCount = 0;
+    for (let x = sampleStartX; x < sampleEndX; x += 2) {
+      const idx = (y * W + x) * 4;
+      const lum = (imgData[idx] * 77 + imgData[idx + 1] * 150 + imgData[idx + 2] * 29) >> 8;
+      if (lum < 75) darkCount++;
+    }
+    const darkRatio = darkCount / (sampleSpan / 2);
+
+    if (darkRatio > 0.72) {
+      if (!inMetaBar) metaBarTopY = y;
+      inMetaBar = true;
+      metaBarBottomY = y;
+    } else if (inMetaBar && darkRatio < 0.35) {
+      break;
+    }
+  }
+
+  if (metaBarTopY === -1 || metaBarBottomY === -1) return null;
+
+  const gridTopNorm = Math.min(0.30, (metaBarBottomY + 12) / H);
+  const gridHeightNorm = 507 / 712;
+
+  const bookletBottomNorm = Math.max(0.18, (metaBarTopY - 5) / H);
+  const bookletHeightNorm = 0.145;
+  const bookletTopNorm = Math.max(0.08, bookletBottomNorm - bookletHeightNorm);
+
+  return {
+    grid: {
+      x: 0.005,
+      y: Number(gridTopNorm.toFixed(4)),
+      w: 0.990,
+      h: Number(Math.min(0.985 - gridTopNorm, gridHeightNorm).toFixed(4)),
+    },
+    booklet: {
+      x: 0.832,
+      y: Number(bookletTopNorm.toFixed(4)),
+      w: 0.166,
+      h: Number((bookletBottomNorm - bookletTopNorm).toFixed(4)),
+    },
+  };
+}
+
 export function detectBookletSet(
   warpedCanvas: HTMLCanvasElement,
   roi: NormalizedRect
@@ -333,34 +397,55 @@ export function detectBookletSet(
     gray[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
   }
 
-  const bubbleCenterY = Math.round(rh * 0.44);
   const bubbleRadius = Math.max(6, Math.round(rw * 0.062));
+
+  let bestCenterY = Math.round(rh * 0.54);
+  let bestRowSignal = -1;
+
+  const minSearchY = Math.max(bubbleRadius + 2, Math.round(rh * 0.35));
+  const maxSearchY = Math.min(rh - bubbleRadius - 2, Math.round(rh * 0.78));
+
+  for (let candY = minSearchY; candY <= maxSearchY; candY++) {
+    let rowDarkness = 0;
+    for (let idx = 0; idx < 4; idx++) {
+      const cx = Math.round(((2 * idx + 1) / 8) * rw);
+      for (let dy = -bubbleRadius; dy <= bubbleRadius; dy++) {
+        for (let dx = -bubbleRadius; dx <= bubbleRadius; dx++) {
+          if (dx * dx + dy * dy <= bubbleRadius * bubbleRadius) {
+            const lum = gray[(candY + dy) * rw + (cx + dx)];
+            if (lum < 190) rowDarkness += 255 - lum;
+          }
+        }
+      }
+    }
+    if (rowDarkness > bestRowSignal) {
+      bestRowSignal = rowDarkness;
+      bestCenterY = candY;
+    }
+  }
 
   let bgSum = 0;
   let bgCount = 0;
-  const sampleBgY = Math.min(rh - 1, bubbleCenterY + bubbleRadius + 4);
-  for (let px = 4; px < rw - 4; px++) {
+  const sampleBgY = Math.min(rh - 3, bestCenterY + bubbleRadius + 6);
+  for (let px = 6; px < rw - 6; px++) {
     const lum = gray[sampleBgY * rw + px];
     if (lum > 140) {
       bgSum += lum;
       bgCount++;
     }
   }
-  const localPaperLum = bgCount > 0 ? bgSum / bgCount : 235;
-  const inkCutoff = localPaperLum * 0.68;
+  const localPaperLum = bgCount > 0 ? bgSum / bgCount : 240;
+  const inkCutoff = localPaperLum * 0.74;
 
-  const fillRatios: Record<OptionLetter, number> = { A: 0, B: 0, C: 0, D: 0 };
-
-  OPTIONS.forEach((opt, idx) => {
-    const cx = Math.round(((2 * idx + 1) / 8) * rw);
+  const measureDisk = (cx: number, cy: number): number => {
     let darkPixels = 0;
     let totalPixels = 0;
-
+    const rSq = bubbleRadius * bubbleRadius;
     for (let dy = -bubbleRadius; dy <= bubbleRadius; dy++) {
       for (let dx = -bubbleRadius; dx <= bubbleRadius; dx++) {
-        if (dx * dx + dy * dy <= bubbleRadius * bubbleRadius) {
+        if (dx * dx + dy * dy <= rSq) {
           const px = cx + dx;
-          const py = bubbleCenterY + dy;
+          const py = cy + dy;
           if (px >= 0 && px < rw && py >= 0 && py < rh) {
             totalPixels++;
             if (gray[py * rw + px] < inkCutoff) {
@@ -370,17 +455,37 @@ export function detectBookletSet(
         }
       }
     }
+    return totalPixels > 0 ? darkPixels / totalPixels : 0;
+  };
 
-    fillRatios[opt] = totalPixels > 0 ? darkPixels / totalPixels : 0;
+  const fillRatios: Record<OptionLetter, number> = { A: 0, B: 0, C: 0, D: 0 };
+  const jitter = Math.max(1, Math.round(bubbleRadius * 0.3));
+  const offsets = [0, -jitter, jitter];
+
+  OPTIONS.forEach((opt, idx) => {
+    const baseCx = Math.round(((2 * idx + 1) / 8) * rw);
+    let bestFill = 0;
+    for (const oy of offsets) {
+      for (const ox of offsets) {
+        const fill = measureDisk(baseCx + ox, bestCenterY + oy);
+        if (fill > bestFill) bestFill = fill;
+      }
+    }
+    fillRatios[opt] = bestFill;
   });
 
-  const FILL_THRESHOLD = 0.38;
-  const REL_MARGIN = 0.11;
   const sorted = [...OPTIONS].sort((a, b) => fillRatios[b] - fillRatios[a]);
   const topOpt = sorted[0];
   const secondOpt = sorted[1];
+  const baselineOpt = sorted[3];
+
   const topFill = fillRatios[topOpt];
   const secondFill = fillRatios[secondOpt];
+  const baselineFill = fillRatios[baselineOpt];
+
+  const FILL_THRESHOLD = 0.35;
+  const CONTRAST_OVER_EMPTY = 0.14;
+  const REL_MARGIN = 0.10;
 
   let detectedSet: BookletSetCode = 'BLANK';
   let confidence = 0;
@@ -392,7 +497,11 @@ export function detectBookletSet(
   ) {
     detectedSet = 'MULTIPLE';
     confidence = 0.5;
-  } else if (topFill >= FILL_THRESHOLD && topFill - secondFill >= REL_MARGIN) {
+  } else if (
+    topFill >= FILL_THRESHOLD &&
+    topFill - baselineFill >= CONTRAST_OVER_EMPTY &&
+    topFill - secondFill >= REL_MARGIN
+  ) {
     detectedSet = topOpt;
     confidence = Math.min(1, (topFill - secondFill) / 0.45);
   } else {
@@ -400,7 +509,12 @@ export function detectBookletSet(
     confidence = Math.max(0, 1 - topFill / FILL_THRESHOLD);
   }
 
-  return { detectedSet, fillRatios, confidence };
+  return {
+    detectedSet,
+    fillRatios,
+    confidence,
+    detectedCenterYNorm: rh > 0 ? bestCenterY / rh : 0.54,
+  };
 }
 
 export function getQuestionBubbleGeometry(
@@ -413,7 +527,8 @@ export function getQuestionBubbleGeometry(
   const questionsPerColumn = Math.ceil(qCount / columnsCount);
 
   const svgColHeight = 507;
-  const svgColWidth = Math.floor((565 - columnsCount * 4) / columnsCount);
+  const totalBoxInnerPt = 565;
+  const svgColWidth = Math.floor((totalBoxInnerPt - columnsCount * 4) / columnsCount);
   const rowStep = svgColHeight / Math.max(1, questionsPerColumn);
 
   const maxRadiusByRow = (rowStep - 2.2) / 2;
@@ -431,12 +546,12 @@ export function getQuestionBubbleGeometry(
   const gridH = activeGridRoi.h * canvasH;
 
   const colSlotW = gridW / columnsCount;
-  const colMarginPx = (2 / 567) * gridW;
+  const colMarginPx = (2 / totalBoxInnerPt) * gridW;
   const innerColW = colSlotW - colMarginPx * 2;
 
   const scaleX = innerColW / svgColWidth;
   const scaleY = gridH / svgColHeight;
-  const sampleRadiusPx = Math.max(4, Math.round(bubbleRadius * Math.min(scaleX, scaleY) * 0.84));
+  const sampleRadiusPx = Math.max(4, Math.round(bubbleRadius * Math.min(scaleX, scaleY) * 0.85));
 
   const bubbles: {
     questionNumber: number;
@@ -444,6 +559,7 @@ export function getQuestionBubbleGeometry(
     cx: number;
     cy: number;
     r: number;
+    rowWhitespaceX: number;
   }[] = [];
 
   for (let colIdx = 0; colIdx < columnsCount; colIdx++) {
@@ -451,6 +567,7 @@ export function getQuestionBubbleGeometry(
     const endQ = Math.min((colIdx + 1) * questionsPerColumn, qCount);
     const rowCount = endQ - startQ + 1;
     const colLeftPx = gridX + colIdx * colSlotW + colMarginPx;
+    const rowWhitespaceX = colLeftPx + 20 * scaleX;
 
     for (let rowIdx = 0; rowIdx < rowCount; rowIdx++) {
       const qNum = startQ + rowIdx;
@@ -466,6 +583,7 @@ export function getQuestionBubbleGeometry(
           cx,
           cy,
           r: sampleRadiusPx,
+          rowWhitespaceX,
         });
       });
     }

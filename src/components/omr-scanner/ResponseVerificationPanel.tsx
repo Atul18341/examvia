@@ -9,6 +9,7 @@ import {
   type OptionLetter,
   type QuestionResponseResult,
   type QuestionStatus,
+  type WarpedDragTarget,
 } from './types';
 
 interface ResponseVerificationPanelProps {
@@ -20,15 +21,12 @@ interface ResponseVerificationPanelProps {
   questionResponses: QuestionResponseResult[];
   keySourceLabel: string;
   keyEntriesCount: number;
-  showBubbleOverlay: boolean;
   isResultRevealed: boolean;
-  isDraggingBookletRoi: boolean;
+  warpedDragTarget: WarpedDragTarget;
   onSelectBookletOverride: (opt: OptionLetter) => void;
-  onNudgeGridY: (delta: number) => void;
-  onToggleBubbleOverlay: () => void;
-  onBookletRoiPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => void;
-  onBookletRoiPointerMove: (e: React.PointerEvent<HTMLCanvasElement>) => void;
-  onBookletRoiPointerUp: (e: React.PointerEvent<HTMLCanvasElement>) => void;
+  onWarpedOverlayPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => void;
+  onWarpedOverlayPointerMove: (e: React.PointerEvent<HTMLCanvasElement>) => void;
+  onWarpedOverlayPointerUp: (e: React.PointerEvent<HTMLCanvasElement>) => void;
   onManualResponseChange: (qNum: number, nextOpt: QuestionStatus) => void;
 }
 
@@ -41,15 +39,12 @@ export default function ResponseVerificationPanel({
   questionResponses,
   keySourceLabel,
   keyEntriesCount,
-  showBubbleOverlay,
   isResultRevealed,
-  isDraggingBookletRoi,
+  warpedDragTarget,
   onSelectBookletOverride,
-  onNudgeGridY,
-  onToggleBubbleOverlay,
-  onBookletRoiPointerDown,
-  onBookletRoiPointerMove,
-  onBookletRoiPointerUp,
+  onWarpedOverlayPointerDown,
+  onWarpedOverlayPointerMove,
+  onWarpedOverlayPointerUp,
   onManualResponseChange,
 }: ResponseVerificationPanelProps) {
   const attemptedCount = questionResponses.filter((r) =>
@@ -132,42 +127,24 @@ export default function ResponseVerificationPanel({
         <div style={styles.warpedBox}>
           <div style={styles.warpedHeaderRow}>
             <p style={styles.warpedLabel}>Detected Bubble Overlay</p>
-            <div style={{ display: 'flex', gap: '6px' }}>
-              <button
-                type="button"
-                onClick={() => onNudgeGridY(-0.004)}
-                style={styles.toggleOverlayBtn}
-                title="Nudge Bubble Grid Up"
-              >
-                ↑ Grid
-              </button>
-              <button
-                type="button"
-                onClick={() => onNudgeGridY(0.004)}
-                style={styles.toggleOverlayBtn}
-                title="Nudge Bubble Grid Down"
-              >
-                ↓ Grid
-              </button>
-              <button type="button" onClick={onToggleBubbleOverlay} style={styles.toggleOverlayBtn}>
-                {showBubbleOverlay ? 'Hide Rings' : 'Show Rings'}
-              </button>
-            </div>
           </div>
           <div style={styles.warpedCanvasWrapper}>
             <canvas ref={warpedCanvasRef} style={styles.warpedCanvas} />
             <canvas
               ref={warpedOverlayRef}
-              onPointerDown={onBookletRoiPointerDown}
-              onPointerMove={onBookletRoiPointerMove}
-              onPointerUp={onBookletRoiPointerUp}
-              onPointerCancel={onBookletRoiPointerUp}
+              onPointerDown={onWarpedOverlayPointerDown}
+              onPointerMove={onWarpedOverlayPointerMove}
+              onPointerUp={onWarpedOverlayPointerUp}
+              onPointerCancel={onWarpedOverlayPointerUp}
               style={{
                 ...styles.warpedOverlayCanvas,
-                cursor: isDraggingBookletRoi ? 'grabbing' : 'move',
+                cursor: warpedDragTarget ? 'grabbing' : 'move',
               }}
             />
           </div>
+          <p style={styles.roiTipText}>
+            Tip: Drag the blue <strong>BOOKLET</strong> box or purple <strong>GRID ROI</strong> frame to adjust alignment.
+          </p>
         </div>
 
         <div style={styles.responsesPanel}>
@@ -196,7 +173,7 @@ export default function ResponseVerificationPanel({
                     {OPTIONS.map((opt) => {
                       const isSelected = item.selectedOption === opt;
                       const isMultiple =
-                        item.selectedOption === 'MULTIPLE' && item.fillRatios[opt] >= 0.36;
+                        item.selectedOption === 'MULTIPLE' && item.fillRatios[opt] >= 0.34;
                       const pct = Math.round(item.fillRatios[opt] * 100);
 
                       return (
@@ -351,15 +328,6 @@ const styles: Record<string, React.CSSProperties> = {
     margin: 0,
     textAlign: 'left',
   },
-  toggleOverlayBtn: {
-    padding: '4px 10px',
-    fontSize: '12px',
-    fontWeight: 600,
-    borderRadius: '6px',
-    border: '1px solid #cbd5e1',
-    backgroundColor: '#f8fafc',
-    cursor: 'pointer',
-  },
   warpedCanvasWrapper: {
     position: 'relative',
     width: '100%',
@@ -380,6 +348,13 @@ const styles: Record<string, React.CSSProperties> = {
     width: '100%',
     height: '100%',
     touchAction: 'none',
+  },
+  roiTipText: {
+    fontSize: '11px',
+    color: '#64748b',
+    marginTop: '6px',
+    marginBottom: 0,
+    textAlign: 'left',
   },
   responsesPanel: {
     width: '100%',

@@ -26,10 +26,17 @@ export type QuestionStatus = OptionLetter | 'BLANK' | 'MULTIPLE';
 export type AnswerKeyMap = Record<number, OptionLetter>;
 export type CornerKey = keyof DetectedCorners;
 
+export type WarpedDragTarget =
+  | { type: 'booklet'; offsetX: number; offsetY: number }
+  | { type: 'gridMove'; offsetX: number; offsetY: number }
+  | { type: 'gridBottomRight' }
+  | null;
+
 export interface BookletDetectionResult {
   detectedSet: BookletSetCode;
   fillRatios: Record<OptionLetter, number>;
   confidence: number;
+  detectedCenterYNorm?: number;
 }
 
 export interface QuestionResponseResult {
@@ -105,11 +112,12 @@ export const CORNER_ORDER: { key: CornerKey; label: string }[] = [
 
 export const OPTIONS: OptionLetter[] = ['A', 'B', 'C', 'D'];
 
+// Shifted slightly right (x: 0.832, w: 0.166) to center over the printed BOOKLET bubbles
 export const DEFAULT_BOOKLET_ROI: NormalizedRect = {
-  x: 0.818,
-  y: 0.112,
-  w: 0.178,
-  h: 0.105,
+  x: 0.832,
+  y: 0.106,
+  w: 0.166,
+  h: 0.130,
 };
 
 export const DEFAULT_RESPONSE_GRID_ROI: NormalizedRect = {
