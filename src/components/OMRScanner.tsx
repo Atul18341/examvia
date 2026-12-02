@@ -858,41 +858,7 @@ export default function OMRScanner({
 
         {detectedCorners && (
           <div style={styles.resultsSection}>
-            <ResponseVerificationPanel
-              warpedCanvasRef={warpedCanvasRef}
-              warpedOverlayRef={warpedOverlayRef}
-              activeBookletSet={activeBookletSet}
-              bookletResult={bookletResult}
-              totalQuestions={totalQuestions}
-              questionResponses={questionResponses}
-              keySourceLabel={keySourceLabel}
-              keyEntriesCount={Object.keys(activeAnswerKey).length}
-              showBubbleOverlay={showBubbleOverlay}
-              autoSnapEnabled={autoSnapEnabled}
-              isResultRevealed={isResultRevealed}
-              warpedDragTarget={warpedDragTarget}
-              onSelectBookletOverride={(opt) => {
-                setManualBookletOverride(opt);
-                setCalculatedResult(null);
-              }}
-              onNudgeGridY={(delta) => {
-                setAutoSnapEnabled(false);
-                setCalculatedResult(null);
-                setGridRoi((prev) => ({
-                  ...prev,
-                  y: Math.max(0.18, Math.min(0.32, +(prev.y + delta).toFixed(4))),
-                }));
-              }}
-              onEnableAutoSnap={() => {
-                setAutoSnapEnabled(true);
-                setCalculatedResult(null);
-              }}
-              onToggleBubbleOverlay={() => setShowBubbleOverlay((prev) => !prev)}
-              onWarpedOverlayPointerDown={handleWarpedOverlayPointerDown}
-              onWarpedOverlayPointerMove={handleWarpedOverlayPointerMove}
-              onWarpedOverlayPointerUp={handleWarpedOverlayPointerUp}
-              onManualResponseChange={handleManualResponseChange}
-            />
+            showBubbleOverlay={showBubbleOverlay}
 
             <ResultMappingSection
               bottomResultRef={bottomResultRef}
