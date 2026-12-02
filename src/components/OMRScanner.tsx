@@ -858,7 +858,27 @@ export default function OMRScanner({
 
         {detectedCorners && (
           <div style={styles.resultsSection}>
-            showBubbleOverlay={showBubbleOverlay}
+           
+<ResponseVerificationPanel
+  warpedCanvasRef={warpedCanvasRef}
+  warpedOverlayRef={warpedOverlayRef}
+  activeBookletSet={activeBookletSet}
+  bookletResult={bookletResult}
+  totalQuestions={totalQuestions}
+  questionResponses={questionResponses}
+  keySourceLabel={keySourceLabel}
+  keyEntriesCount={Object.keys(activeAnswerKey).length}
+  isResultRevealed={isResultRevealed}
+  warpedDragTarget={warpedDragTarget}
+  onSelectBookletOverride={(opt) => {
+    setManualBookletOverride(opt);
+    setCalculatedResult(null);
+  }}
+  onWarpedOverlayPointerDown={handleWarpedOverlayPointerDown}
+  onWarpedOverlayPointerMove={handleWarpedOverlayPointerMove}
+  onWarpedOverlayPointerUp={handleWarpedOverlayPointerUp}
+  onManualResponseChange={handleManualResponseChange}
+/>
 
             <ResultMappingSection
               bottomResultRef={bottomResultRef}
