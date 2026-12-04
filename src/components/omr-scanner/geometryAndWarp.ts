@@ -23,48 +23,66 @@ interface BlobCandidate {
   rectangularity: number;
 }
 
-export function binarizeImage(imageData: ImageData, bias = 0.85): Uint8Array {
+/**
+ * Bradley-Roth Integral-Image Local Adaptive Thresholding
+ * Handles uneven classroom shadows and phone glare across all 4 corner markers in O(W*H) time.
+ */
+export function binarizeImage(imageData: ImageData, sensitivity = 0.82): Uint8Array {
   const { width, height, data } = imageData;
   const totalPixels = width * height;
   const gray = new Uint8Array(totalPixels);
-  const histogram = new Int32Array(256);
+  const integral = new Uint32Array(totalPixels);
 
-  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
-    const lum = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
-    gray[p] = lum;
-    histogram[lum]++;
-  }
-
-  let sum = 0;
-  for (let t = 0; t < 256; t++) sum += t * histogram[t];
-
-  let sumB = 0;
-  let wB = 0;
-  let maxVariance = 0;
-  let threshold = 110;
-
-  for (let t = 0; t < 256; t++) {
-    wB += histogram[t];
-    if (wB === 0) continue;
-    const wF = totalPixels - wB;
-    if (wF === 0) break;
-
-    sumB += t * histogram[t];
-    const mB = sumB / wB;
-    const mF = (sum - sumB) / wF;
-    const variance = wB * wF * (mB - mF) * (mB - mF);
-
-    if (variance > maxVariance) {
-      maxVariance = variance;
-      threshold = t;
+  // 1. Convert to grayscale & build 2D summed-area table (integral image)
+  for (let y = 0; y < height; y++) {
+    let rowSum = 0;
+    const rowOffset = y * width;
+    for (let x = 0; x < width; x++) {
+      const p = rowOffset + x;
+      const idx = p * 4;
+      const lum = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+      gray[p] = lum;
+      rowSum += lum;
+      integral[p] = y === 0 ? rowSum : integral[p - width] + rowSum;
     }
   }
 
-  const adjustedThreshold = Math.max(40, Math.min(185, threshold * bias));
+  // 2. Dynamic window radius (~1/16th of image width)
+  const radius = Math.max(16, Math.floor(width / 32));
   const binary = new Uint8Array(totalPixels);
-  for (let p = 0; p < totalPixels; p++) {
-    binary[p] = gray[p] < adjustedThreshold ? 1 : 0;
+
+  for (let y = 0; y < height; y++) {
+    const y1 = Math.max(0, y - radius);
+    const y2 = Math.min(height - 1, y + radius);
+    const rowOffset = y * width;
+
+    for (let x = 0; x < width; x++) {
+      const p = rowOffset + x;
+      const lum = gray[p];
+
+      // Fast reject for bright white background pixels
+      if (lum >= 180) {
+        binary[p] = 0;
+        continue;
+      }
+
+      const x1 = Math.max(0, x - radius);
+      const x2 = Math.min(width - 1, x + radius);
+      const area = (x2 - x1 + 1) * (y2 - y1 + 1);
+
+      const sumBR = integral[y2 * width + x2];
+      const sumTR = y1 > 0 ? integral[(y1 - 1) * width + x2] : 0;
+      const sumBL = x1 > 0 ? integral[y2 * width + (x1 - 1)] : 0;
+      const sumTL = y1 > 0 && x1 > 0 ? integral[(y1 - 1) * width + (x1 - 1)] : 0;
+
+      const localSum = sumBR - sumTR - sumBL + sumTL;
+      const localMean = localSum / area;
+
+      // Pixel is foreground ink if significantly darker than its local neighborhood
+      binary[p] = lum < localMean * sensitivity ? 1 : 0;
+    }
   }
+
   return binary;
 }
 
@@ -551,7 +569,8 @@ export function getQuestionBubbleGeometry(
 
   const scaleX = innerColW / svgColWidth;
   const scaleY = gridH / svgColHeight;
-  const sampleRadiusPx = Math.max(4, Math.round(bubbleRadius * Math.min(scaleX, scaleY) * 0.85));
+  // Tighter 0.72 factor avoids sampling printed circle borders during jitter alignment
+  const sampleRadiusPx = Math.max(3, Math.round(bubbleRadius * Math.min(scaleX, scaleY) * 0.72));
 
   const bubbles: {
     questionNumber: number;

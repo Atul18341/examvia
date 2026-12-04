@@ -100,7 +100,8 @@ export function detectQuestionResponses(
       const localPaperLum = bgCount > 0 ? bgSum / bgCount : 240;
       const inkCutoff = localPaperLum * 0.74;
 
-      const jitterStep = Math.max(1, Math.round(r * 0.35));
+      // Subtle jitter (0.25 * r) keeps the tightened disk inside the bubble interior
+      const jitterStep = Math.max(1, Math.round(r * 0.25));
       const offsets = [0, -jitterStep, jitterStep];
 
       for (const b of qBubbles) {
@@ -120,25 +121,24 @@ export function detectQuestionResponses(
     const secondOpt = sorted[1];
     const baselineOpt = sorted[3];
 
-    const topFill = ratios[topOpt];
-    const secondFill = ratios[secondOpt];
+    // Subtract the row's lightest bubble (printed ring noise baseline) from each option
     const baselineFill = ratios[baselineOpt];
+    const netTopFill = Math.max(0, ratios[topOpt] - baselineFill);
+    const netSecondFill = Math.max(0, ratios[secondOpt] - baselineFill);
 
-    const ABS_FILL_THRESHOLD = 0.34;
-    const CONTRAST_OVER_EMPTY = 0.14;
-    const REL_MARGIN_THRESHOLD = 0.10;
+    const NET_FILL_THRESHOLD = 0.26;
+    const REL_MARGIN_THRESHOLD = 0.11;
 
     let selectedOption: QuestionStatus = 'BLANK';
     if (
-      topFill >= ABS_FILL_THRESHOLD &&
-      secondFill >= ABS_FILL_THRESHOLD &&
-      topFill - secondFill < REL_MARGIN_THRESHOLD
+      netTopFill >= NET_FILL_THRESHOLD &&
+      netSecondFill >= NET_FILL_THRESHOLD &&
+      netTopFill - netSecondFill < REL_MARGIN_THRESHOLD
     ) {
       selectedOption = 'MULTIPLE';
     } else if (
-      topFill >= ABS_FILL_THRESHOLD &&
-      topFill - baselineFill >= CONTRAST_OVER_EMPTY &&
-      topFill - secondFill >= REL_MARGIN_THRESHOLD
+      netTopFill >= NET_FILL_THRESHOLD &&
+      netTopFill - netSecondFill >= REL_MARGIN_THRESHOLD
     ) {
       selectedOption = topOpt;
     }
@@ -409,9 +409,10 @@ export function drawWarpedAnnotations(
       const res = responseMap.get(b.questionNumber);
       if (!res) continue;
 
+      const rowBaselineFill = Math.min(...Object.values(res.fillRatios));
       const isMarkedOption = res.selectedOption === b.option;
       const isMultipleBubble =
-        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] >= 0.34;
+        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] - rowBaselineFill >= 0.26;
       const isCorrectHint =
         revealGrading && res.correctOption === b.option && res.isCorrect === false;
 
