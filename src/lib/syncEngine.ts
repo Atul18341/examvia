@@ -53,7 +53,10 @@ export class ExamviaSyncEngine {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    const timeoutId = setTimeout(
+      () => controller.abort(new DOMException('Sync pull request timed out', 'TimeoutError')),
+      15000
+    );
 
     try {
       if (!db.isOpen()) await db.open();
@@ -67,6 +70,8 @@ export class ExamviaSyncEngine {
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       });
+
+      clearTimeout(timeoutId);
 
       if (!response.ok) {
         let serverErrorMsg = 'Server rejected Examvia pull request.';
@@ -147,13 +152,13 @@ export class ExamviaSyncEngine {
       return { success: true, pulledCount };
     } catch (err: any) {
       console.error('Examvia pull failed:', err);
-      if (err.name === 'AbortError') {
+      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         return { success: false, pulledCount: 0, error: 'Pull Timeout: Network too slow.' };
       }
       return {
         success: false,
         pulledCount: 0,
-        error: err.message || 'Network error during pull.',
+        error: err?.message || 'Network error during pull.',
       };
     } finally {
       clearTimeout(timeoutId);
@@ -167,15 +172,19 @@ export class ExamviaSyncEngine {
   }): Promise<SyncResult> {
     const pullAfterPush = options?.pullAfterPush ?? true;
 
-    if (this.isSyncing || isSyncMutexLocked || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+    if (
+      this.isSyncing ||
+      isSyncMutexLocked ||
+      (typeof navigator !== 'undefined' && !navigator.onLine)
+    ) {
       return { success: false, error: 'Sync already in progress or device is offline.' };
     }
 
     this.isSyncing = true;
     isSyncMutexLocked = true;
 
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    let controller: AbortController | null = null;
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     try {
       if (!db.isOpen()) await db.open();
@@ -191,7 +200,9 @@ export class ExamviaSyncEngine {
       let pushedCount = 0;
 
       if (totalPendingCount > 0) {
-        console.log(`Examvia Sync: Found ${totalPendingCount} pending mutations. Preparing bulk payload...`);
+        console.log(
+          `Examvia Sync: Found ${totalPendingCount} pending mutations. Preparing bulk payload...`
+        );
 
         const sanitizedExams = pendingExams.map((exam) => ({
           ...exam,
@@ -199,24 +210,31 @@ export class ExamviaSyncEngine {
           clientTimestamp: exam.createdAt || Date.now(),
         }));
 
-        const sanitizedStudents = [];
-        for (const student of pendingStudents) {
-          let omrImageBase64: string | null = null;
-          if (student.omrBlob instanceof Blob) {
-            try {
-              omrImageBase64 = await convertBlobToBase64(student.omrBlob);
-            } catch (e) {
-              console.error(`Failed to convert OMR blob for student: ${student.id}`, e);
+        const sanitizedStudents = await Promise.all(
+          pendingStudents.map(async (student) => {
+            let omrImageBase64: string | null = null;
+            if (student.omrBlob instanceof Blob) {
+              try {
+                omrImageBase64 = await convertBlobToBase64(student.omrBlob);
+              } catch (e) {
+                console.error(`Failed to convert OMR blob for student: ${student.id}`, e);
+              }
             }
-          }
 
-          const { omrBlob, ...serializableStudent } = student;
-          sanitizedStudents.push({
-            ...serializableStudent,
-            omrImageUrl: omrImageBase64 || student.omrImageUrl || null,
-            clientTimestamp: Date.now(),
-          });
-        }
+            const { omrBlob, ...serializableStudent } = student;
+            return {
+              ...serializableStudent,
+              omrImageUrl: omrImageBase64 || student.omrImageUrl || null,
+              clientTimestamp: Date.now(),
+            };
+          })
+        );
+
+        controller = new AbortController();
+        timeoutId = setTimeout(
+          () => controller?.abort(new DOMException('Sync push request timed out', 'TimeoutError')),
+          30000
+        );
 
         const response = await fetch('/api/sync', {
           method: 'POST',
@@ -227,6 +245,11 @@ export class ExamviaSyncEngine {
             studentRecords: sanitizedStudents,
           }),
         });
+
+        if (timeoutId) {
+          clearTimeout(timeoutId);
+          timeoutId = null;
+        }
 
         if (!response.ok) {
           let serverErrorMsg = 'Server rejected Examvia batch synchronization payload.';
@@ -279,12 +302,12 @@ export class ExamviaSyncEngine {
       };
     } catch (err: any) {
       console.error('Examvia bulk sync flush failed:', err);
-      if (err.name === 'AbortError') {
+      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         return { success: false, error: 'Sync Timeout: Network connection too slow.' };
       }
-      return { success: false, error: err.message || 'Network link error during sync.' };
+      return { success: false, error: err?.message || 'Network link error during sync.' };
     } finally {
-      clearTimeout(timeoutId);
+      if (timeoutId) clearTimeout(timeoutId);
       this.isSyncing = false;
       isSyncMutexLocked = false;
     }

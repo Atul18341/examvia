@@ -215,10 +215,48 @@ export default function ExamDashboardPage() {
     }
   };
 
+  const handleDownloadOmrSheet = () => {
+    if (!selectedStudentOmr) return;
+
+    const safeRoll = selectedStudentOmr.rollNo.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const safeName = selectedStudentOmr.name.trim().replace(/[^a-zA-Z0-9_-]+/g, '_');
+
+    if (selectedStudentOmr.omrBlob instanceof Blob) {
+      const ext = selectedStudentOmr.omrBlob.type.includes('webp')
+        ? 'webp'
+        : selectedStudentOmr.omrBlob.type.includes('png')
+        ? 'png'
+        : 'jpg';
+      const blobUrl = URL.createObjectURL(selectedStudentOmr.omrBlob);
+      const link = document.createElement('a');
+      link.href = blobUrl;
+      link.download = `OMR_${examId}_${safeRoll}_${safeName}.${ext}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+      return;
+    }
+
+    if (selectedStudentOmr.omrImageUrl) {
+      const ext = selectedStudentOmr.omrImageUrl.startsWith('data:image/webp')
+        ? 'webp'
+        : selectedStudentOmr.omrImageUrl.startsWith('data:image/png')
+        ? 'png'
+        : 'jpg';
+      const link = document.createElement('a');
+      link.href = selectedStudentOmr.omrImageUrl;
+      link.download = `OMR_${examId}_${safeRoll}_${safeName}.${ext}`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
+  };
+
   const isOfflineMode = exam?.examMode === 'offline';
   const isOnlineMode = exam?.examMode === 'online';
 
-  // Download Attendance CSV Template (already sorted by Roll No ascending)
+  // Download Attendance CSV Template (sorted by Roll No ascending)
   const handleDownloadAttendanceTemplate = () => {
     const headers = isOnlineMode
       ? ['Roll No', 'Candidate Name', 'Checked In (Yes/No)', 'Check-In Time', 'Submitted At']
@@ -766,35 +804,54 @@ export default function ExamDashboardPage() {
         )}
       </div>
 
-      {/* View OMR Modal */}
+      {/* View OMR Modal — Full Sheet View + Download */}
       {isViewOmrOpen && selectedStudentOmr && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
-            <div className="flex justify-between items-center p-5 border-b border-slate-100 bg-slate-50">
+        <div className="fixed inset-0 bg-slate-900/70 backdrop-blur-sm z-50 flex items-center justify-center p-3 sm:p-6">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-3xl w-full max-h-[92vh] flex flex-col overflow-hidden">
+            <div className="flex justify-between items-center px-5 py-4 border-b border-slate-100 bg-slate-50 shrink-0">
               <div>
                 <h3 className="font-black text-slate-900 text-base">OMR Sheet Preview</h3>
                 <p className="text-xs text-slate-500">
-                  {selectedStudentOmr.name} (Roll No: {selectedStudentOmr.rollNo})
+                  {selectedStudentOmr.name} • Roll No:{' '}
+                  <span className="font-mono font-bold text-slate-700">
+                    {selectedStudentOmr.rollNo}
+                  </span>
+                  {selectedStudentOmr.bookletSet && (
+                    <span className="ml-2 bg-indigo-50 text-indigo-700 border border-indigo-200 px-2 py-0.5 rounded-md font-black text-[10px]">
+                      Set {selectedStudentOmr.bookletSet}
+                    </span>
+                  )}
+                  {selectedStudentOmr.marksScored !== undefined && (
+                    <span className="ml-2 font-mono font-bold text-emerald-700">
+                      ({selectedStudentOmr.marksScored}/{selectedStudentOmr.maxMarks})
+                    </span>
+                  )}
                 </p>
               </div>
               <button
                 onClick={() => setIsViewOmrOpen(false)}
                 className="p-2 text-slate-400 hover:text-slate-700 bg-white border border-slate-200 rounded-2xl cursor-pointer"
+                title="Close Preview"
               >
                 <X size={18} />
               </button>
             </div>
-            <div className="p-6 space-y-4">
+
+            <div className="flex-1 overflow-auto bg-slate-100/80 p-3 sm:p-5 flex items-center justify-center">
               <img
                 src={selectedStudentOmr.omrImageUrl}
-                alt="OMR Sheet Scan"
-                className="w-full h-80 object-cover rounded-2xl border border-slate-200"
+                alt={`OMR Sheet Scan - ${selectedStudentOmr.name}`}
+                className="max-w-full max-h-[72vh] w-auto h-auto object-contain rounded-xl border border-slate-300 shadow-md bg-white"
               />
+            </div>
+
+            <div className="px-5 py-4 border-t border-slate-100 bg-white flex justify-end shrink-0">
               <button
-                onClick={() => setIsViewOmrOpen(false)}
-                className="w-full py-3 bg-slate-900 text-white rounded-2xl text-xs font-black uppercase tracking-wider cursor-pointer"
+                type="button"
+                onClick={handleDownloadOmrSheet}
+                className="inline-flex items-center justify-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl text-xs font-black uppercase tracking-wider shadow-sm cursor-pointer"
               >
-                Close Preview
+                <Download size={15} /> Download OMR
               </button>
             </div>
           </div>
