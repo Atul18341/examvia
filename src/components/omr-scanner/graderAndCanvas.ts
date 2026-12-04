@@ -1,5 +1,5 @@
 // components/omr-scanner/graderAndCanvas.ts
-import { getQuestionBubbleGeometry } from './geometryAndWarp';
+import { getBookletBubbleCentersX, getQuestionBubbleGeometry } from './geometryAndWarp';
 import {
   OPTIONS,
   type BookletDetectionResult,
@@ -100,8 +100,7 @@ export function detectQuestionResponses(
       const localPaperLum = bgCount > 0 ? bgSum / bgCount : 240;
       const inkCutoff = localPaperLum * 0.74;
 
-      // Subtle jitter (0.25 * r) keeps the tightened disk inside the bubble interior
-      const jitterStep = Math.max(1, Math.round(r * 0.25));
+      const jitterStep = Math.max(1, Math.round(r * 0.35));
       const offsets = [0, -jitterStep, jitterStep];
 
       for (const b of qBubbles) {
@@ -121,24 +120,25 @@ export function detectQuestionResponses(
     const secondOpt = sorted[1];
     const baselineOpt = sorted[3];
 
-    // Subtract the row's lightest bubble (printed ring noise baseline) from each option
+    const topFill = ratios[topOpt];
+    const secondFill = ratios[secondOpt];
     const baselineFill = ratios[baselineOpt];
-    const netTopFill = Math.max(0, ratios[topOpt] - baselineFill);
-    const netSecondFill = Math.max(0, ratios[secondOpt] - baselineFill);
 
-    const NET_FILL_THRESHOLD = 0.26;
-    const REL_MARGIN_THRESHOLD = 0.11;
+    const ABS_FILL_THRESHOLD = 0.34;
+    const CONTRAST_OVER_EMPTY = 0.14;
+    const REL_MARGIN_THRESHOLD = 0.10;
 
     let selectedOption: QuestionStatus = 'BLANK';
     if (
-      netTopFill >= NET_FILL_THRESHOLD &&
-      netSecondFill >= NET_FILL_THRESHOLD &&
-      netTopFill - netSecondFill < REL_MARGIN_THRESHOLD
+      topFill >= ABS_FILL_THRESHOLD &&
+      secondFill >= ABS_FILL_THRESHOLD &&
+      topFill - secondFill < REL_MARGIN_THRESHOLD
     ) {
       selectedOption = 'MULTIPLE';
     } else if (
-      netTopFill >= NET_FILL_THRESHOLD &&
-      netTopFill - netSecondFill >= REL_MARGIN_THRESHOLD
+      topFill >= ABS_FILL_THRESHOLD &&
+      topFill - baselineFill >= CONTRAST_OVER_EMPTY &&
+      topFill - secondFill >= REL_MARGIN_THRESHOLD
     ) {
       selectedOption = topOpt;
     }
@@ -318,7 +318,7 @@ export function drawWarpedAnnotations(
   height: number,
   roi: NormalizedRect,
   activeGridRoi: NormalizedRect,
-  bResult: BookletDetectionResult | null,
+  bResult: (BookletDetectionResult & { detectedCenterYNorm?: number }) | null,
   bOverride: OptionLetter | null,
   responses: QuestionResponseResult[],
   qCount: number,
@@ -353,12 +353,13 @@ export function drawWarpedAnnotations(
   const activeSet = bOverride ?? bResult?.detectedSet ?? '?';
   ctx.fillText(`BOOKLET [${activeSet}]`, rx + rw / 2, ry - 11);
 
-  const centerRatioY = bResult?.detectedCenterYNorm ?? 0.54;
+ const centerRatioY = bResult?.detectedCenterYNorm ?? 0.38;
   const bubbleCenterY = ry + rh * centerRatioY;
   const bubbleRadius = Math.max(6, rw * 0.062);
+  const centersX = getBookletBubbleCentersX(rw);
 
   OPTIONS.forEach((opt, idx) => {
-    const cx = rx + ((2 * idx + 1) / 8) * rw;
+    const cx = rx + centersX[idx];
     const isSelected = activeSet === opt;
 
     ctx.beginPath();
@@ -409,10 +410,9 @@ export function drawWarpedAnnotations(
       const res = responseMap.get(b.questionNumber);
       if (!res) continue;
 
-      const rowBaselineFill = Math.min(...Object.values(res.fillRatios));
       const isMarkedOption = res.selectedOption === b.option;
       const isMultipleBubble =
-        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] - rowBaselineFill >= 0.26;
+        res.selectedOption === 'MULTIPLE' && res.fillRatios[b.option] >= 0.34;
       const isCorrectHint =
         revealGrading && res.correctOption === b.option && res.isCorrect === false;
 

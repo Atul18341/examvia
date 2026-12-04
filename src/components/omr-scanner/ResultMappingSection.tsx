@@ -1,14 +1,13 @@
 // components/omr-scanner/ResultMappingSection.tsx
 'use client';
 
-import React from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import type { CalculatedOMRResult, PresentStudentOption } from './types';
 
 interface ResultMappingSectionProps {
   bottomResultRef: React.RefObject<HTMLDivElement | null>;
   calculatedResult: CalculatedOMRResult | null;
   presentStudents: PresentStudentOption[];
-  unmappedPresentCount: number;
   selectedStudent: PresentStudentOption | null;
   selectedStudentId: string;
   allowRemapExisting: boolean;
@@ -27,7 +26,6 @@ export default function ResultMappingSection({
   bottomResultRef,
   calculatedResult,
   presentStudents,
-  unmappedPresentCount,
   selectedStudent,
   selectedStudentId,
   allowRemapExisting,
@@ -41,10 +39,68 @@ export default function ResultMappingSection({
   onMapResultToStudent,
   onNextScan,
 }: ResultMappingSectionProps) {
+  const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [rollSearchQuery, setRollSearchQuery] = useState('');
+
+  const dropdownContainerRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Close dropdown when clicking outside
+  useEffect(() => {
+    function handleOutsideClick(e: MouseEvent) {
+      if (
+        dropdownContainerRef.current &&
+        !dropdownContainerRef.current.contains(e.target as Node)
+      ) {
+        setIsDropdownOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleOutsideClick);
+    return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, []);
+
+  // Auto-focus search input whenever dropdown opens
+  useEffect(() => {
+    if (isDropdownOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [isDropdownOpen]);
+
+  // Sort students in ascending order of Roll No (numeric-aware)
+  const sortedStudents = useMemo(() => {
+    return [...presentStudents].sort((a, b) =>
+      String(a.rollNo).trim().localeCompare(String(b.rollNo).trim(), undefined, {
+        numeric: true,
+        sensitivity: 'base',
+      })
+    );
+  }, [presentStudents]);
+
+  // Filter sorted list instantaneously by Roll No (or Name) without scrolling
+  const filteredStudents = useMemo(() => {
+    const query = rollSearchQuery.trim().toLowerCase();
+    if (!query) return sortedStudents;
+    return sortedStudents.filter(
+      (st) =>
+        String(st.rollNo).toLowerCase().includes(query) ||
+        st.name.toLowerCase().includes(query)
+    );
+  }, [sortedStudents, rollSearchQuery]);
+
+  // Only show a selected student if `selectedStudentId` is explicitly non-empty
+  const activeSelectedStudent = selectedStudentId ? selectedStudent : null;
+
   const isMapDisabled =
-    !selectedStudent ||
+    !activeSelectedStudent ||
     isMappingResult ||
-    (Boolean(selectedStudent.omrScanned) && !allowRemapExisting);
+    (Boolean(activeSelectedStudent.omrScanned) && !allowRemapExisting);
+
+  const handleSelectOption = (st: PresentStudentOption, disabled: boolean) => {
+    if (disabled) return;
+    onSelectStudentId(st.id);
+    setIsDropdownOpen(false);
+    setRollSearchQuery('');
+  };
 
   return (
     <div ref={bottomResultRef} style={styles.bottomResultSection}>
@@ -67,7 +123,9 @@ export default function ResultMappingSection({
               <div>
                 <span style={styles.scorecardEyebrow}>
                   FINAL CALCULATED RESULT
-                  {selectedStudent ? ` • ROLL ${selectedStudent.rollNo} (${selectedStudent.name})` : ''}
+                  {activeSelectedStudent
+                    ? ` • ROLL ${activeSelectedStudent.rollNo} (${activeSelectedStudent.name})`
+                    : ''}
                 </span>
                 <h3 style={styles.scorecardMarks}>
                   {calculatedResult.totalScore}{' '}
@@ -128,8 +186,7 @@ export default function ResultMappingSection({
           <div style={styles.studentMapBox}>
             <div style={styles.studentMapTopMeta}>
               <span style={styles.studentMapHeaderNote}>
-                Unmapped Present Students: <strong>{unmappedPresentCount}</strong> /{' '}
-                {presentStudents.length}
+                Present Students: <strong>{presentStudents.length}</strong>
               </span>
               <label style={styles.remapToggleLabel}>
                 <input
@@ -142,36 +199,139 @@ export default function ResultMappingSection({
             </div>
 
             <div style={styles.studentMapRow}>
-              <div style={styles.studentSelectGroup}>
-                <label htmlFor="present-student-select" style={styles.studentMapLabel}>
-                  Present Student:
+              <div ref={dropdownContainerRef} style={styles.studentSelectGroup}>
+                <label htmlFor="present-student-trigger" style={styles.studentMapLabel}>
+                  Present Student (Sorted by Roll No):
                 </label>
-                <select
-                  id="present-student-select"
-                  value={selectedStudentId}
-                  onChange={(e) => onSelectStudentId(e.target.value)}
-                  style={styles.studentSelect}
+
+                {/* Dropdown Trigger Button — always defaults to placeholder until user picks a student */}
+                <button
+                  id="present-student-trigger"
+                  type="button"
+                  onClick={() => setIsDropdownOpen((prev) => !prev)}
+                  style={{
+                    ...styles.dropdownTriggerBtn,
+                    color: activeSelectedStudent ? '#0f172a' : '#64748b',
+                  }}
+                  aria-expanded={isDropdownOpen}
                 >
-                  <option value="">-- Select Present Student --</option>
-                  {presentStudents.map((st) => {
-                    const isMapped = Boolean(st.omrScanned);
-                    const isOptionDisabled = isMapped && !allowRemapExisting;
-                    return (
-                      <option
-                        key={st.id}
-                        value={st.id}
-                        disabled={isOptionDisabled}
-                        style={{
-                          color: isOptionDisabled ? '#94a3b8' : '#0f172a',
-                          backgroundColor: isOptionDisabled ? '#f1f5f9' : '#ffffff',
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    {activeSelectedStudent
+                      ? `Roll ${activeSelectedStudent.rollNo} — ${activeSelectedStudent.name}${
+                          activeSelectedStudent.omrScanned
+                            ? ` [Mapped • ${activeSelectedStudent.marksScored ?? 0}/${
+                                activeSelectedStudent.maxMarks ?? 0
+                              }]`
+                            : ''
+                        }`
+                      : '-- Select Present Student --'}
+                  </span>
+                  <span style={{ fontSize: '11px', color: '#475569', marginLeft: '8px' }}>
+                    {isDropdownOpen ? '▲' : '▼'}
+                  </span>
+                </button>
+
+                {/* Searchable Dropdown Menu */}
+                {isDropdownOpen && (
+                  <div style={styles.dropdownMenu}>
+                    {/* Sticky Search Box at the Top */}
+                    <div style={styles.dropdownSearchHeader}>
+                      <input
+                        ref={searchInputRef}
+                        type="text"
+                        value={rollSearchQuery}
+                        onChange={(e) => setRollSearchQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            setIsDropdownOpen(false);
+                          } else if (e.key === 'Enter' && filteredStudents.length > 0) {
+                            e.preventDefault();
+                            const firstAvailable = filteredStudents.find(
+                              (st) => !st.omrScanned || allowRemapExisting
+                            );
+                            if (firstAvailable) {
+                              handleSelectOption(firstAvailable, false);
+                            }
+                          }
                         }}
-                      >
-                        Roll {st.rollNo} — {st.name}
-                        {isMapped ? ` [Mapped • ${st.marksScored ?? 0}/${st.maxMarks ?? 0}]` : ''}
-                      </option>
-                    );
-                  })}
-                </select>
+                        placeholder="🔍 Type Roll No or Name to filter..."
+                        style={styles.dropdownSearchInput}
+                      />
+                      {rollSearchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRollSearchQuery('');
+                            searchInputRef.current?.focus();
+                          }}
+                          style={styles.clearSearchBtn}
+                          title="Clear search"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+
+                    {/* Filtered & Ascending Roll-Sorted Options List */}
+                    <div style={styles.dropdownOptionsList}>
+                      {selectedStudentId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectStudentId('');
+                            setIsDropdownOpen(false);
+                            setRollSearchQuery('');
+                          }}
+                          style={styles.dropdownClearOption}
+                        >
+                          -- Clear Selection --
+                        </button>
+                      )}
+
+                      {filteredStudents.length === 0 ? (
+                        <div style={styles.dropdownEmptyState}>
+                          No student found matching &ldquo;{rollSearchQuery}&rdquo;
+                        </div>
+                      ) : (
+                        filteredStudents.map((st) => {
+                          const isMapped = Boolean(st.omrScanned);
+                          const isOptionDisabled = isMapped && !allowRemapExisting;
+                          const isSelected = st.id === selectedStudentId;
+
+                          return (
+                            <button
+                              key={st.id}
+                              type="button"
+                              disabled={isOptionDisabled}
+                              onClick={() => handleSelectOption(st, isOptionDisabled)}
+                              style={{
+                                ...styles.dropdownOptionItem,
+                                backgroundColor: isSelected
+                                  ? '#eef2ff'
+                                  : isOptionDisabled
+                                  ? '#f8fafc'
+                                  : '#ffffff',
+                                color: isOptionDisabled ? '#94a3b8' : '#0f172a',
+                                cursor: isOptionDisabled ? 'not-allowed' : 'pointer',
+                                fontWeight: isSelected ? 800 : 600,
+                              }}
+                            >
+                              <span>
+                                <strong style={{ fontFamily: 'monospace' }}>Roll {st.rollNo}</strong> —{' '}
+                                {st.name}
+                              </span>
+                              {isMapped && (
+                                <span style={styles.mappedTag}>
+                                  Mapped • {st.marksScored ?? 0}/{st.maxMarks ?? 0}
+                                </span>
+                              )}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div style={styles.serialFieldGroup}>
@@ -202,12 +362,21 @@ export default function ResultMappingSection({
               >
                 {isMappingResult
                   ? 'Mapping...'
-                  : selectedStudent
-                  ? `✓ Map Result to Roll ${selectedStudent.rollNo}`
+                  : activeSelectedStudent
+                  ? `✓ Map Result to Roll ${activeSelectedStudent.rollNo}`
                   : '✓ Map Result to Student'}
               </button>
 
-              <button type="button" onClick={onNextScan} style={styles.nextScanBtn}>
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectStudentId('');
+                  setRollSearchQuery('');
+                  setIsDropdownOpen(false);
+                  onNextScan();
+                }}
+                style={styles.nextScanBtn}
+              >
                 ➡️ Next Scan
               </button>
             </div>
@@ -366,11 +535,12 @@ const styles: Record<string, React.CSSProperties> = {
     display: 'flex',
     flexWrap: 'wrap',
     gap: '12px',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     justifyContent: 'space-between',
     marginBottom: '14px',
   },
   studentSelectGroup: {
+    position: 'relative',
     flex: '1 1 320px',
     display: 'flex',
     flexDirection: 'column',
@@ -387,7 +557,7 @@ const styles: Record<string, React.CSSProperties> = {
     fontWeight: 700,
     color: '#1e293b',
   },
-  studentSelect: {
+  dropdownTriggerBtn: {
     width: '100%',
     padding: '10px 12px',
     borderRadius: '8px',
@@ -397,6 +567,98 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: '13px',
     fontWeight: 700,
     cursor: 'pointer',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    textAlign: 'left',
+  },
+  dropdownMenu: {
+    position: 'absolute',
+    top: '100%',
+    left: 0,
+    right: 0,
+    marginTop: '4px',
+    backgroundColor: '#ffffff',
+    border: '1px solid #94a3b8',
+    borderRadius: '10px',
+    boxShadow: '0 10px 25px -5px rgba(15, 23, 42, 0.18)',
+    zIndex: 40,
+    overflow: 'hidden',
+  },
+  dropdownSearchHeader: {
+    position: 'sticky',
+    top: 0,
+    backgroundColor: '#f1f5f9',
+    padding: '8px',
+    borderBottom: '1px solid #cbd5e1',
+    display: 'flex',
+    alignItems: 'center',
+    gap: '6px',
+  },
+  dropdownSearchInput: {
+    width: '100%',
+    padding: '8px 10px',
+    borderRadius: '6px',
+    border: '1px solid #94a3b8',
+    backgroundColor: '#ffffff',
+    color: '#0f172a',
+    fontSize: '13px',
+    fontWeight: 600,
+    outline: 'none',
+    boxSizing: 'border-box',
+  },
+  clearSearchBtn: {
+    padding: '6px 9px',
+    borderRadius: '6px',
+    border: '1px solid #cbd5e1',
+    backgroundColor: '#ffffff',
+    color: '#475569',
+    fontSize: '12px',
+    fontWeight: 700,
+    cursor: 'pointer',
+  },
+  dropdownOptionsList: {
+    maxHeight: '220px',
+    overflowY: 'auto',
+    display: 'flex',
+    flexDirection: 'column',
+  },
+  dropdownClearOption: {
+    padding: '8px 12px',
+    border: 'none',
+    borderBottom: '1px solid #f1f5f9',
+    backgroundColor: '#f8fafc',
+    color: '#64748b',
+    fontSize: '12px',
+    fontWeight: 600,
+    textAlign: 'left',
+    cursor: 'pointer',
+  },
+  dropdownOptionItem: {
+    padding: '9px 12px',
+    border: 'none',
+    borderBottom: '1px solid #f1f5f9',
+    fontSize: '13px',
+    textAlign: 'left',
+    display: 'flex',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: '8px',
+  },
+  mappedTag: {
+    fontSize: '11px',
+    fontWeight: 700,
+    color: '#475569',
+    backgroundColor: '#e2e8f0',
+    padding: '2px 7px',
+    borderRadius: '6px',
+    whiteSpace: 'nowrap',
+  },
+  dropdownEmptyState: {
+    padding: '14px 12px',
+    fontSize: '12px',
+    color: '#64748b',
+    textAlign: 'center',
   },
   serialInputField: {
     width: '100%',

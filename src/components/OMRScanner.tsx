@@ -149,11 +149,6 @@ export default function OMRScanner({
     loadPresentStudents();
   }, [loadPresentStudents]);
 
-  const unmappedPresentCount = useMemo(
-    () => presentStudents.filter((s) => !s.omrScanned).length,
-    [presentStudents]
-  );
-
   const selectedStudent = useMemo(
     () => presentStudents.find((s) => s.id === selectedStudentId) || null,
     [presentStudents, selectedStudentId]
@@ -661,18 +656,18 @@ export default function OMRScanner({
 
       await db.studentRecords.put(updatedStudent as DbStudentRecord);
 
-      const nextStudents = presentStudents.map((s) => (s.id === updatedStudent.id ? updatedStudent : s));
+      const nextStudents = presentStudents.map((s) =>
+        s.id === updatedStudent.id ? updatedStudent : s
+      );
       setPresentStudents(nextStudents);
 
-      const nextUnmapped = nextStudents.find((s) => !s.omrScanned);
-      setSelectedStudentId(nextUnmapped ? nextUnmapped.id : '');
+      // Clear selection without auto-filling or suggesting next unmapped student
+      setSelectedStudentId('');
       setOmrSerialNo('');
 
       setMapNotice({
         type: 'success',
-        message: `Result mapped to Roll ${updatedStudent.rollNo} — ${updatedStudent.name} (${calculatedResult.totalScore}/${calculatedResult.maxMarks} • ${calculatedResult.passed ? 'PASSED' : 'FAILED'}).${
-          nextUnmapped ? ` Next unmapped: Roll ${nextUnmapped.rollNo} (${nextUnmapped.name}).` : ' All present students mapped!'
-        }`,
+        message: `Result mapped to Roll ${updatedStudent.rollNo} — ${updatedStudent.name} (${calculatedResult.totalScore}/${calculatedResult.maxMarks} • ${calculatedResult.passed ? 'PASSED' : 'FAILED'}).`,
       });
 
       onStudentMapped?.(updatedStudent, calculatedResult, warpedCanvas);
@@ -858,33 +853,31 @@ export default function OMRScanner({
 
         {detectedCorners && (
           <div style={styles.resultsSection}>
-           
-<ResponseVerificationPanel
-  warpedCanvasRef={warpedCanvasRef}
-  warpedOverlayRef={warpedOverlayRef}
-  activeBookletSet={activeBookletSet}
-  bookletResult={bookletResult}
-  totalQuestions={totalQuestions}
-  questionResponses={questionResponses}
-  keySourceLabel={keySourceLabel}
-  keyEntriesCount={Object.keys(activeAnswerKey).length}
-  isResultRevealed={isResultRevealed}
-  warpedDragTarget={warpedDragTarget}
-  onSelectBookletOverride={(opt) => {
-    setManualBookletOverride(opt);
-    setCalculatedResult(null);
-  }}
-  onWarpedOverlayPointerDown={handleWarpedOverlayPointerDown}
-  onWarpedOverlayPointerMove={handleWarpedOverlayPointerMove}
-  onWarpedOverlayPointerUp={handleWarpedOverlayPointerUp}
-  onManualResponseChange={handleManualResponseChange}
-/>
+            <ResponseVerificationPanel
+              warpedCanvasRef={warpedCanvasRef}
+              warpedOverlayRef={warpedOverlayRef}
+              activeBookletSet={activeBookletSet}
+              bookletResult={bookletResult}
+              totalQuestions={totalQuestions}
+              questionResponses={questionResponses}
+              keySourceLabel={keySourceLabel}
+              keyEntriesCount={Object.keys(activeAnswerKey).length}
+              isResultRevealed={isResultRevealed}
+              warpedDragTarget={warpedDragTarget}
+              onSelectBookletOverride={(opt) => {
+                setManualBookletOverride(opt);
+                setCalculatedResult(null);
+              }}
+              onWarpedOverlayPointerDown={handleWarpedOverlayPointerDown}
+              onWarpedOverlayPointerMove={handleWarpedOverlayPointerMove}
+              onWarpedOverlayPointerUp={handleWarpedOverlayPointerUp}
+              onManualResponseChange={handleManualResponseChange}
+            />
 
             <ResultMappingSection
               bottomResultRef={bottomResultRef}
               calculatedResult={calculatedResult}
               presentStudents={presentStudents}
-              unmappedPresentCount={unmappedPresentCount}
               selectedStudent={selectedStudent}
               selectedStudentId={selectedStudentId}
               allowRemapExisting={allowRemapExisting}
