@@ -52,7 +52,6 @@ function verifyCoordinatorRequest(
 
 export async function GET(request: NextRequest) {
   const authUser = verifyCoordinatorRequest(request);
-  console.log("Auth-User:",authUser)
   if (!authUser) {
     return NextResponse.json(
       { success: false, error: 'Unauthorized: Valid coordinator session required.' },
@@ -67,7 +66,6 @@ export async function GET(request: NextRequest) {
 
     client = await pool.connect();
 
-    // Fetch only exams owned by the authenticated userId
     const examsResult = examId
       ? await client.query(
           'SELECT * FROM exams WHERE id = $1 AND user_id = $2',
@@ -78,7 +76,6 @@ export async function GET(request: NextRequest) {
           [authUser.userId]
         );
 
-    // Fetch only student records belonging to exams owned by authUser.userId
     const studentsResult = examId
       ? await client.query(
           `SELECT sr.*
@@ -111,6 +108,7 @@ export async function GET(request: NextRequest) {
       questionPaper: row.question_paper ?? [],
       answerKey: row.answer_key ?? {},
       createdAt: row.created_at ?? new Date().toISOString(),
+      updatedAt: row.updated_at ?? row.created_at ?? new Date().toISOString(),
       syncStatus: 'synced' as const,
     }));
 
@@ -128,11 +126,12 @@ export async function GET(request: NextRequest) {
         checkInTime: row.check_in_time ?? undefined,
         bookletSet: row.booklet_set ?? undefined,
         submittedAt: row.submitted_at ?? undefined,
-        omrScanned: row.omr_scanned,
+        omrScanned: Boolean(row.omr_scanned),
         omrImageUrl: row.omr_image_url ?? undefined,
         marksScored: row.marks_scored ?? undefined,
         maxMarks: row.max_marks ?? undefined,
         passed: row.passed ?? undefined,
+        updatedAt: row.updated_at ?? undefined,
         syncStatus: 'synced' as const,
       };
     });
@@ -168,109 +167,161 @@ export async function POST(request: NextRequest) {
     let processedCount = 0;
 
     if (Array.isArray(exams) && exams.length > 0) {
-      for (const exam of exams) {
-        // Stamp user_id from verified JWT and block overwriting another user's exam ID
-        const query = `
-          INSERT INTO exams (
-            id, user_id, exam_title, exam_mode, duration_minutes, total_questions,
-            passing_marks, enable_negative_marking, negative_mark_value, enable_sets,
-            instructions, subjects, question_paper, answer_key
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-          ON CONFLICT (id) DO UPDATE SET
-            exam_title = EXCLUDED.exam_title,
-            exam_mode = EXCLUDED.exam_mode,
-            duration_minutes = EXCLUDED.duration_minutes,
-            total_questions = EXCLUDED.total_questions,
-            passing_marks = EXCLUDED.passing_marks,
-            enable_negative_marking = EXCLUDED.enable_negative_marking,
-            negative_mark_value = EXCLUDED.negative_mark_value,
-            enable_sets = EXCLUDED.enable_sets,
-            instructions = EXCLUDED.instructions,
-            subjects = EXCLUDED.subjects,
-            question_paper = EXCLUDED.question_paper,
-            answer_key = EXCLUDED.answer_key
-          WHERE exams.user_id = EXCLUDED.user_id;
-        `;
-        const res = await client.query(query, [
-          exam.id,
-          authUser.userId,
-          exam.examTitle,
-          exam.examMode,
-          exam.durationMinutes,
-          exam.totalQuestions,
-          exam.passingMarks,
-          exam.enableNegativeMarking || false,
-          exam.negativeMarkValue || 0,
-          exam.enableSets || false,
-          exam.instructions,
-          JSON.stringify(exam.subjects || []),
-          JSON.stringify(exam.questionPaper || []),
-          JSON.stringify(exam.answerKey || {}),
-        ]);
-
-        if (res.rowCount === 0) {
-          throw new Error(`Forbidden: Exam ID "${exam.id}" belongs to another coordinator.`);
-        }
-        processedCount++;
+      const examIds = exams.map((e) => e.id).filter(Boolean);
+      const foreignExamCheck = await client.query(
+        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND user_id <> $2 LIMIT 1',
+        [examIds, authUser.userId]
+      );
+      if (foreignExamCheck.rows.length > 0) {
+        throw new Error(
+          `Forbidden: Exam ID "${foreignExamCheck.rows[0].id}" belongs to another coordinator.`
+        );
       }
+
+      const examQuery = `
+        INSERT INTO exams (
+          id, user_id, exam_title, exam_mode, duration_minutes, total_questions,
+          passing_marks, enable_negative_marking, negative_mark_value, enable_sets,
+          instructions, subjects, question_paper, answer_key
+        )
+        SELECT * FROM UNNEST(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::int[], $6::int[],
+          $7::int[], $8::boolean[], $9::numeric[], $10::boolean[],
+          $11::text[], $12::jsonb[], $13::jsonb[], $14::jsonb[]
+        )
+        ON CONFLICT (id) DO UPDATE SET
+          exam_title = EXCLUDED.exam_title,
+          exam_mode = EXCLUDED.exam_mode,
+          duration_minutes = EXCLUDED.duration_minutes,
+          total_questions = EXCLUDED.total_questions,
+          passing_marks = EXCLUDED.passing_marks,
+          enable_negative_marking = EXCLUDED.enable_negative_marking,
+          negative_mark_value = EXCLUDED.negative_mark_value,
+          enable_sets = EXCLUDED.enable_sets,
+          instructions = COALESCE(EXCLUDED.instructions, exams.instructions),
+          subjects = CASE
+            WHEN jsonb_array_length(EXCLUDED.subjects) > 0 THEN EXCLUDED.subjects
+            ELSE exams.subjects
+          END,
+          question_paper = CASE
+            WHEN jsonb_array_length(EXCLUDED.question_paper) > 0 THEN EXCLUDED.question_paper
+            ELSE exams.question_paper
+          END,
+          answer_key = CASE
+            WHEN EXCLUDED.answer_key <> '{}'::jsonb THEN EXCLUDED.answer_key
+            ELSE exams.answer_key
+          END
+        WHERE exams.user_id = EXCLUDED.user_id;
+      `;
+
+      const res = await client.query(examQuery, [
+        exams.map((e) => e.id),
+        exams.map(() => authUser.userId),
+        exams.map((e) => e.examTitle),
+        exams.map((e) => e.examMode),
+        exams.map((e) => e.durationMinutes),
+        exams.map((e) => e.totalQuestions),
+        exams.map((e) => e.passingMarks),
+        exams.map((e) => Boolean(e.enableNegativeMarking)),
+        exams.map((e) => Number(e.negativeMarkValue ?? 0)),
+        exams.map((e) => Boolean(e.enableSets)),
+        exams.map((e) => e.instructions ?? null),
+        exams.map((e) => JSON.stringify(e.subjects || [])),
+        exams.map((e) => JSON.stringify(Array.isArray(e.questionPaper) ? e.questionPaper : [])),
+        exams.map((e) =>
+          JSON.stringify(e.answerKey && typeof e.answerKey === 'object' ? e.answerKey : {})
+        ),
+      ]);
+
+      processedCount += res.rowCount ?? exams.length;
     }
 
     if (Array.isArray(studentRecords) && studentRecords.length > 0) {
-      for (const student of studentRecords) {
-        // Verify parent exam belongs to authUser.userId before upserting student record
-        const ownershipCheck = await client.query(
-          'SELECT 1 FROM exams WHERE id = $1 AND user_id = $2 LIMIT 1',
-          [student.examId, authUser.userId]
+      const referencedExamIds = Array.from(
+        new Set(studentRecords.map((s) => s.examId).filter(Boolean))
+      );
+
+      const ownedExamsRes = await client.query(
+        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND user_id = $2',
+        [referencedExamIds, authUser.userId]
+      );
+      const ownedExamSet = new Set<string>(ownedExamsRes.rows.map((r) => r.id));
+
+      const unownedExamId = referencedExamIds.find((id) => !ownedExamSet.has(id));
+      if (unownedExamId) {
+        throw new Error(
+          `Forbidden: Cannot attach student record to unowned exam "${unownedExamId}".`
         );
+      }
 
-        if (ownershipCheck.rows.length === 0) {
-          throw new Error(
-            `Forbidden: Cannot attach student record to unowned exam "${student.examId}".`
-          );
-        }
-// Inside POST(request) -> studentRecords upsert:
-        const resolvedAttendance =
-          student.attendance === 'present' || student.checkedIn ? 'present' : 'absent';
+      // Deduplicate within the same batch by (examId, rollNo), keeping the latest entry
+      const dedupedMap = new Map<string, any>();
+      for (const student of studentRecords) {
+        const cleanRoll = String(student.rollNo || '').trim();
+        if (!student.examId || !cleanRoll) continue;
+        dedupedMap.set(`${student.examId}::${cleanRoll}`, {
+          ...student,
+          cleanRoll,
+          canonicalId: student.id || `${student.examId}-${cleanRoll}`,
+        });
+      }
 
-        const query = `
+      const batch = Array.from(dedupedMap.values());
+
+      if (batch.length > 0) {
+        const studentQuery = `
           INSERT INTO student_records (
             id, exam_id, name, roll_no, attendance, checked_in, check_in_time,
             booklet_set, submitted_at, omr_scanned, omr_image_url, marks_scored, max_marks, passed
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
-          ON CONFLICT (id) DO UPDATE SET
-            exam_id = EXCLUDED.exam_id,
-            name = EXCLUDED.name,
-            roll_no = EXCLUDED.roll_no,
-            attendance = EXCLUDED.attendance,
-            checked_in = EXCLUDED.checked_in,
-            check_in_time = EXCLUDED.check_in_time,
-            booklet_set = EXCLUDED.booklet_set,
-            submitted_at = EXCLUDED.submitted_at,
-            omr_scanned = EXCLUDED.omr_scanned,
-            omr_image_url = EXCLUDED.omr_image_url,
-            marks_scored = EXCLUDED.marks_scored,
-            max_marks = EXCLUDED.max_marks,
-            passed = EXCLUDED.passed;
+          SELECT * FROM UNNEST(
+            $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::boolean[],
+            $7::text[], $8::text[], $9::text[], $10::boolean[], $11::text[],
+            $12::numeric[], $13::numeric[], $14::boolean[]
+          )
+          ON CONFLICT (exam_id, roll_no) DO UPDATE SET
+            name = COALESCE(NULLIF(EXCLUDED.name, ''), student_records.name),
+            attendance = CASE
+              WHEN EXCLUDED.attendance = 'present' OR student_records.omr_scanned = true THEN 'present'
+              ELSE EXCLUDED.attendance
+            END,
+            checked_in = (
+              EXCLUDED.checked_in
+              OR student_records.checked_in
+              OR student_records.omr_scanned
+            ),
+            check_in_time = COALESCE(EXCLUDED.check_in_time, student_records.check_in_time),
+            booklet_set = COALESCE(EXCLUDED.booklet_set, student_records.booklet_set),
+            submitted_at = COALESCE(EXCLUDED.submitted_at, student_records.submitted_at),
+            omr_scanned = (EXCLUDED.omr_scanned OR student_records.omr_scanned),
+            omr_image_url = COALESCE(EXCLUDED.omr_image_url, student_records.omr_image_url),
+            marks_scored = COALESCE(EXCLUDED.marks_scored, student_records.marks_scored),
+            max_marks = COALESCE(EXCLUDED.max_marks, student_records.max_marks),
+            passed = COALESCE(EXCLUDED.passed, student_records.passed);
         `;
-        await client.query(query, [
-          student.id,
-          student.examId,
-          student.name,
-          student.rollNo,
-          resolvedAttendance,
-          resolvedAttendance === 'present' || Boolean(student.checkedIn),
-          student.checkInTime ?? null,
-          student.bookletSet ?? null,
-          student.submittedAt ?? null,
-          student.omrScanned || false,
-          student.omrImageUrl ?? null,
-          student.marksScored ?? null,
-          student.maxMarks ?? null,
-          student.passed ?? null,
+
+        const res = await client.query(studentQuery, [
+          batch.map((s) => s.canonicalId),
+          batch.map((s) => s.examId),
+          batch.map((s) => s.name ?? ''),
+          batch.map((s) => s.cleanRoll),
+          batch.map((s) =>
+            s.attendance === 'present' || s.checkedIn ? 'present' : 'absent'
+          ),
+          batch.map((s) =>
+            Boolean(s.attendance === 'present' || s.checkedIn)
+          ),
+          batch.map((s) => s.checkInTime ?? null),
+          batch.map((s) => s.bookletSet ?? null),
+          batch.map((s) => s.submittedAt ?? null),
+          batch.map((s) => Boolean(s.omrScanned)),
+          batch.map((s) => s.omrImageUrl ?? null),
+          batch.map((s) => (s.marksScored !== undefined && s.marksScored !== null ? Number(s.marksScored) : null)),
+          batch.map((s) => (s.maxMarks !== undefined && s.maxMarks !== null ? Number(s.maxMarks) : null)),
+          batch.map((s) => (s.passed !== undefined && s.passed !== null ? Boolean(s.passed) : null)),
         ]);
-        processedCount++;
+
+        processedCount += res.rowCount ?? batch.length;
       }
     }
 

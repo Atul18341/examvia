@@ -1,7 +1,6 @@
 // lib/syncEngine.ts
 import { db, LocalExam, StudentRecord } from './db';
 
-// Converts local Blob/File objects into Base64 strings for server transmission
 const convertBlobToBase64 = (blob: Blob): Promise<string> => {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -12,6 +11,10 @@ const convertBlobToBase64 = (blob: Blob): Promise<string> => {
 };
 
 let isSyncMutexLocked = false;
+
+const PUSH_BATCH_SIZE = 10;
+const PUSH_TIMEOUT_MS = 45000;
+const PULL_TIMEOUT_MS = 20000;
 
 export interface SyncResult {
   success: boolean;
@@ -42,7 +45,67 @@ export class ExamviaSyncEngine {
     }
   }
 
-  // Pulls remote exams & studentRecords from PostgreSQL and merges safely into Dexie
+  private async postPushChunk(payload: {
+    exams: unknown[];
+    studentRecords: unknown[];
+  }): Promise<{ success: boolean; count: number; error?: string }> {
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new DOMException('Sync push request timed out', 'AbortError'));
+    }, PUSH_TIMEOUT_MS);
+
+    try {
+      const response = await fetch('/api/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify(payload),
+      });
+
+      if (!response.ok) {
+        let serverErrorMsg = 'Server rejected Examvia batch synchronization payload.';
+        try {
+          const errData = await response.json();
+          if (errData.error) serverErrorMsg = `Sync Error: ${errData.error}`;
+        } catch {}
+        throw new Error(serverErrorMsg);
+      }
+
+      const result = await response.json();
+      if (!result.success) {
+        return {
+          success: false,
+          count: 0,
+          error: result.error || 'Unknown push synchronization failure.',
+        };
+      }
+
+      const totalItems = payload.exams.length + payload.studentRecords.length;
+      return {
+        success: true,
+        count: result.counts?.total ?? totalItems,
+      };
+    } catch (err: any) {
+      if (timedOut || err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+        return {
+          success: false,
+          count: 0,
+          error: 'Sync Timeout: Sync push request timed out.',
+        };
+      }
+      return {
+        success: false,
+        count: 0,
+        error: err?.message || 'Network link error during sync.',
+      };
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
   public async pullRemoteData(examId?: string): Promise<{
     success: boolean;
     pulledCount: number;
@@ -53,10 +116,12 @@ export class ExamviaSyncEngine {
     }
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(
-      () => controller.abort(new DOMException('Sync pull request timed out', 'TimeoutError')),
-      15000
-    );
+    let timedOut = false;
+
+    const timeoutId = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new DOMException('Sync pull request timed out', 'AbortError'));
+    }, PULL_TIMEOUT_MS);
 
     try {
       if (!db.isOpen()) await db.open();
@@ -70,8 +135,6 @@ export class ExamviaSyncEngine {
         headers: { Accept: 'application/json' },
         signal: controller.signal,
       });
-
-      clearTimeout(timeoutId);
 
       if (!response.ok) {
         let serverErrorMsg = 'Server rejected Examvia pull request.';
@@ -107,13 +170,21 @@ export class ExamviaSyncEngine {
           if (!remoteExam.id) continue;
           const existingLocal = localExamMap.get(remoteExam.id);
 
-          // Do not overwrite unpushed local offline edits
           if (existingLocal && existingLocal.syncStatus !== 'synced') {
             continue;
           }
 
           examsToUpsert.push({
+            ...existingLocal,
             ...remoteExam,
+            questionPaper:
+              remoteExam.questionPaper && remoteExam.questionPaper.length > 0
+                ? remoteExam.questionPaper
+                : existingLocal?.questionPaper ?? [],
+            answerKey:
+              remoteExam.answerKey && Object.keys(remoteExam.answerKey).length > 0
+                ? remoteExam.answerKey
+                : existingLocal?.answerKey ?? {},
             syncStatus: 'synced',
           });
         }
@@ -124,20 +195,32 @@ export class ExamviaSyncEngine {
         }
 
         const localStudents = await db.studentRecords.toArray();
-        const localStudentMap = new Map(localStudents.map((s) => [s.id, s]));
+        const localStudentById = new Map(localStudents.map((s) => [s.id, s]));
+        const localStudentByRoll = new Map(
+          localStudents.map((s) => [`${s.examId}::${String(s.rollNo).trim()}`, s])
+        );
 
         const studentsToUpsert: StudentRecord[] = [];
         for (const remoteStudent of remoteStudents) {
           if (!remoteStudent.id) continue;
-          const existingLocal = localStudentMap.get(remoteStudent.id);
+          const rollKey = `${remoteStudent.examId}::${String(remoteStudent.rollNo).trim()}`;
+          const existingLocal =
+            localStudentById.get(remoteStudent.id) || localStudentByRoll.get(rollKey);
 
-          // Do not overwrite unpushed local offline edits
           if (existingLocal && existingLocal.syncStatus !== 'synced') {
             continue;
           }
 
           studentsToUpsert.push({
+            ...existingLocal,
             ...remoteStudent,
+            id: existingLocal?.id || remoteStudent.id,
+            omrScanned: Boolean(remoteStudent.omrScanned || existingLocal?.omrScanned),
+            marksScored: remoteStudent.marksScored ?? existingLocal?.marksScored,
+            maxMarks: remoteStudent.maxMarks ?? existingLocal?.maxMarks,
+            passed: remoteStudent.passed ?? existingLocal?.passed,
+            bookletSet: remoteStudent.bookletSet ?? existingLocal?.bookletSet,
+            omrImageUrl: remoteStudent.omrImageUrl ?? existingLocal?.omrImageUrl,
             omrBlob: existingLocal?.omrBlob,
             syncStatus: 'synced',
           });
@@ -152,7 +235,7 @@ export class ExamviaSyncEngine {
       return { success: true, pulledCount };
     } catch (err: any) {
       console.error('Examvia pull failed:', err);
-      if (err?.name === 'AbortError' || err?.name === 'TimeoutError') {
+      if (timedOut || err?.name === 'AbortError' || err?.name === 'TimeoutError') {
         return { success: false, pulledCount: 0, error: 'Pull Timeout: Network too slow.' };
       }
       return {
@@ -165,7 +248,6 @@ export class ExamviaSyncEngine {
     }
   }
 
-  // Core synchronization method: pushes pending local mutations, then pulls remote updates
   public async syncPendingData(options?: {
     pullAfterPush?: boolean;
     examId?: string;
@@ -183,13 +265,9 @@ export class ExamviaSyncEngine {
     this.isSyncing = true;
     isSyncMutexLocked = true;
 
-    let controller: AbortController | null = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-
     try {
       if (!db.isOpen()) await db.open();
 
-      // Catch both 'pending' and records where syncStatus was omitted (undefined)
       const allExams = await db.exams.toArray();
       const pendingExams = allExams.filter((e) => e.syncStatus !== 'synced');
 
@@ -200,83 +278,87 @@ export class ExamviaSyncEngine {
       let pushedCount = 0;
 
       if (totalPendingCount > 0) {
-        console.log(
-          `Examvia Sync: Found ${totalPendingCount} pending mutations. Preparing bulk payload...`
-        );
-
         const sanitizedExams = pendingExams.map((exam) => ({
           ...exam,
           examSet: exam.enableSets ? 'default' : null,
           clientTimestamp: exam.createdAt || Date.now(),
         }));
 
-        const sanitizedStudents = await Promise.all(
-          pendingStudents.map(async (student) => {
-            let omrImageBase64: string | null = null;
-            if (student.omrBlob instanceof Blob) {
-              try {
-                omrImageBase64 = await convertBlobToBase64(student.omrBlob);
-              } catch (e) {
-                console.error(`Failed to convert OMR blob for student: ${student.id}`, e);
+        // Push exams first
+        if (sanitizedExams.length > 0) {
+          const examPush = await this.postPushChunk({
+            exams: sanitizedExams,
+            studentRecords: [],
+          });
+          if (!examPush.success) {
+            return { success: false, error: examPush.error };
+          }
+          await db.transaction('rw', [db.exams], async () => {
+            for (const exam of pendingExams) {
+              if (!exam.id) continue;
+              const current = await db.exams.get(exam.id);
+              if (current && JSON.stringify(current) === JSON.stringify(exam)) {
+                await db.exams.update(exam.id, { syncStatus: 'synced' });
               }
             }
+          });
+          pushedCount += examPush.count;
+        }
 
-            const { omrBlob, ...serializableStudent } = student;
+        // Push student records in smaller chunks so base64 OMR images don't exceed timeout
+        for (let i = 0; i < pendingStudents.length; i += PUSH_BATCH_SIZE) {
+          const batchStudents = pendingStudents.slice(i, i + PUSH_BATCH_SIZE);
+          const batchSnapshots = new Map<string, string>(
+            batchStudents.map((s) => [s.id!, JSON.stringify({ ...s, omrBlob: undefined })])
+          );
+
+          const sanitizedBatch = await Promise.all(
+            batchStudents.map(async (student) => {
+              let omrImageBase64: string | null = null;
+              if (student.omrBlob instanceof Blob) {
+                try {
+                  omrImageBase64 = await convertBlobToBase64(student.omrBlob);
+                } catch (e) {
+                  console.error(`Failed to convert OMR blob for student: ${student.id}`, e);
+                }
+              }
+
+              const { omrBlob, ...serializableStudent } = student;
+              return {
+                ...serializableStudent,
+                omrImageUrl: omrImageBase64 || student.omrImageUrl || null,
+                clientTimestamp: Date.now(),
+              };
+            })
+          );
+
+          const chunkRes = await this.postPushChunk({
+            exams: [],
+            studentRecords: sanitizedBatch,
+          });
+
+          if (!chunkRes.success) {
             return {
-              ...serializableStudent,
-              omrImageUrl: omrImageBase64 || student.omrImageUrl || null,
-              clientTimestamp: Date.now(),
+              success: false,
+              counts: { total: pushedCount, pushed: pushedCount, pulled: 0 },
+              error: chunkRes.error,
             };
-          })
-        );
-
-        controller = new AbortController();
-        timeoutId = setTimeout(
-          () => controller?.abort(new DOMException('Sync push request timed out', 'TimeoutError')),
-          30000
-        );
-
-        const response = await fetch('/api/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          signal: controller.signal,
-          body: JSON.stringify({
-            exams: sanitizedExams,
-            studentRecords: sanitizedStudents,
-          }),
-        });
-
-        if (timeoutId) {
-          clearTimeout(timeoutId);
-          timeoutId = null;
-        }
-
-        if (!response.ok) {
-          let serverErrorMsg = 'Server rejected Examvia batch synchronization payload.';
-          try {
-            const errData = await response.json();
-            if (errData.error) serverErrorMsg = `Sync Error: ${errData.error}`;
-          } catch {}
-          throw new Error(serverErrorMsg);
-        }
-
-        const result = await response.json();
-
-        if (!result.success) {
-          return { success: false, error: result.error || 'Unknown push synchronization failure.' };
-        }
-
-        await db.transaction('rw', [db.exams, db.studentRecords], async () => {
-          for (const exam of pendingExams) {
-            if (exam.id) await db.exams.update(exam.id, { syncStatus: 'synced' });
           }
-          for (const student of pendingStudents) {
-            if (student.id) await db.studentRecords.update(student.id, { syncStatus: 'synced' });
-          }
-        });
 
-        pushedCount = result.counts?.total ?? totalPendingCount;
-        console.log(`Examvia Sync: Successfully pushed ${pushedCount} rows to PostgreSQL.`);
+          await db.transaction('rw', [db.studentRecords], async () => {
+            for (const [id, snapshot] of batchSnapshots.entries()) {
+              const current = await db.studentRecords.get(id);
+              if (
+                current &&
+                JSON.stringify({ ...current, omrBlob: undefined }) === snapshot
+              ) {
+                await db.studentRecords.update(id, { syncStatus: 'synced' });
+              }
+            }
+          });
+
+          pushedCount += chunkRes.count;
+        }
       }
 
       let pulledCount = 0;
@@ -307,7 +389,6 @@ export class ExamviaSyncEngine {
       }
       return { success: false, error: err?.message || 'Network link error during sync.' };
     } finally {
-      if (timeoutId) clearTimeout(timeoutId);
       this.isSyncing = false;
       isSyncMutexLocked = false;
     }
