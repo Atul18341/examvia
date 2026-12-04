@@ -40,6 +40,13 @@ interface DashboardStudentRecord extends DbStudentRecord {
   bookletSet?: 'A' | 'B' | 'C' | 'D';
 }
 
+function compareRollNoAsc(a: string, b: string): number {
+  return a.trim().localeCompare(b.trim(), undefined, {
+    numeric: true,
+    sensitivity: 'base',
+  });
+}
+
 function parseCsvLine(line: string): string[] {
   const result: string[] = [];
   let current = '';
@@ -101,25 +108,25 @@ export default function ExamDashboardPage() {
 
     setExam(foundExam || null);
     setStudents(
-      rawRecords.map((item) => {
-        const extended = item as DashboardStudentRecord;
-        const resolvedOmrUrl =
-          item.omrImageUrl ||
-          (item.omrBlob instanceof Blob ? URL.createObjectURL(item.omrBlob) : undefined);
+      rawRecords
+        .map((item) => {
+          const extended = item as DashboardStudentRecord;
+          const resolvedOmrUrl =
+            item.omrImageUrl ||
+            (item.omrBlob instanceof Blob ? URL.createObjectURL(item.omrBlob) : undefined);
 
-        return {
-          ...item,
-          checkedIn:
-            extended.checkedIn !== undefined
-              ? Boolean(extended.checkedIn)
-              : Boolean(item.omrScanned || item.submittedAt),
-          checkInTime: extended.checkInTime,
-          
-          bookletSet: extended.bookletSet,
-          omrImageUrl: resolvedOmrUrl,
-          
-        };
-      })
+          return {
+            ...item,
+            checkedIn:
+              extended.checkedIn !== undefined
+                ? Boolean(extended.checkedIn)
+                : Boolean(item.omrScanned || item.submittedAt),
+            checkInTime: extended.checkInTime,
+            bookletSet: extended.bookletSet,
+            omrImageUrl: resolvedOmrUrl,
+          };
+        })
+        .sort((a, b) => compareRollNoAsc(a.rollNo, b.rollNo))
     );
   }, [examId]);
 
@@ -211,7 +218,7 @@ export default function ExamDashboardPage() {
   const isOfflineMode = exam?.examMode === 'offline';
   const isOnlineMode = exam?.examMode === 'online';
 
-  // Download Attendance CSV Template
+  // Download Attendance CSV Template (already sorted by Roll No ascending)
   const handleDownloadAttendanceTemplate = () => {
     const headers = isOnlineMode
       ? ['Roll No', 'Candidate Name', 'Checked In (Yes/No)', 'Check-In Time', 'Submitted At']
@@ -602,7 +609,7 @@ export default function ExamDashboardPage() {
               Candidate Roster & Evaluation Matrix
             </h2>
             <p className="text-xs font-medium text-slate-500 mt-1">
-              Manage attendance, OMR scanning results, and evaluation status for {exam.examTitle}.
+              Manage attendance, OMR scanning results, and evaluation status for {exam.examTitle} (sorted by Roll No ascending).
             </p>
           </div>
 
@@ -662,7 +669,7 @@ export default function ExamDashboardPage() {
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50/80 text-slate-400 uppercase font-black tracking-wider border-b border-slate-200 text-[10px]">
-                  <th className="p-4 sm:p-5">Roll No</th>
+                  <th className="p-4 sm:p-5">Roll No ↑</th>
                   <th className="p-4 sm:p-5">Candidate Name</th>
                   <th className="p-4 sm:p-5">
                     {isOfflineMode ? 'Attendance' : 'Checked In & Time'}
