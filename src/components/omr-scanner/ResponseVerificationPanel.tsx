@@ -9,7 +9,6 @@ import {
   type OptionLetter,
   type QuestionResponseResult,
   type QuestionStatus,
-  type WarpedDragTarget,
 } from './types';
 
 interface ResponseVerificationPanelProps {
@@ -22,11 +21,7 @@ interface ResponseVerificationPanelProps {
   keySourceLabel: string;
   keyEntriesCount: number;
   isResultRevealed: boolean;
-  warpedDragTarget: WarpedDragTarget;
   onSelectBookletOverride: (opt: OptionLetter) => void;
-  onWarpedOverlayPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => void;
-  onWarpedOverlayPointerMove: (e: React.PointerEvent<HTMLCanvasElement>) => void;
-  onWarpedOverlayPointerUp: (e: React.PointerEvent<HTMLCanvasElement>) => void;
   onManualResponseChange: (qNum: number, nextOpt: QuestionStatus) => void;
 }
 
@@ -40,11 +35,7 @@ export default function ResponseVerificationPanel({
   keySourceLabel,
   keyEntriesCount,
   isResultRevealed,
-  warpedDragTarget,
   onSelectBookletOverride,
-  onWarpedOverlayPointerDown,
-  onWarpedOverlayPointerMove,
-  onWarpedOverlayPointerUp,
   onManualResponseChange,
 }: ResponseVerificationPanelProps) {
   const attemptedCount = questionResponses.filter((r) =>
@@ -130,21 +121,8 @@ export default function ResponseVerificationPanel({
           </div>
           <div style={styles.warpedCanvasWrapper}>
             <canvas ref={warpedCanvasRef} style={styles.warpedCanvas} />
-            <canvas
-              ref={warpedOverlayRef}
-              onPointerDown={onWarpedOverlayPointerDown}
-              onPointerMove={onWarpedOverlayPointerMove}
-              onPointerUp={onWarpedOverlayPointerUp}
-              onPointerCancel={onWarpedOverlayPointerUp}
-              style={{
-                ...styles.warpedOverlayCanvas,
-                cursor: warpedDragTarget ? 'grabbing' : 'move',
-              }}
-            />
+            <canvas ref={warpedOverlayRef} style={styles.warpedOverlayCanvas} />
           </div>
-          <p style={styles.roiTipText}>
-            Tip: Drag the blue <strong>BOOKLET</strong> box or purple <strong>GRID ROI</strong> frame to adjust alignment.
-          </p>
         </div>
 
         <div style={styles.responsesPanel}>
@@ -331,7 +309,7 @@ const styles: Record<string, React.CSSProperties> = {
   warpedCanvasWrapper: {
     position: 'relative',
     width: '100%',
-    aspectRatio: '1000 / 1274',
+    aspectRatio: '1000 / 1236',
     border: '1px solid #94a3b8',
     borderRadius: '8px',
     overflow: 'hidden',
@@ -347,14 +325,8 @@ const styles: Record<string, React.CSSProperties> = {
     inset: 0,
     width: '100%',
     height: '100%',
-    touchAction: 'none',
-  },
-  roiTipText: {
-    fontSize: '11px',
-    color: '#64748b',
-    marginTop: '6px',
-    marginBottom: 0,
-    textAlign: 'left',
+    pointerEvents: 'none',
+    cursor: 'default',
   },
   responsesPanel: {
     width: '100%',

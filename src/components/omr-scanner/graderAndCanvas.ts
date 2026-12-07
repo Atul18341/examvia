@@ -263,7 +263,7 @@ export function drawDetectionOverlay(
   width: number,
   height: number,
   corners: DetectedCorners | null,
-  draggingKey: CornerKey | null,
+  _draggingKey: CornerKey | null,
   cornerOrder: { key: CornerKey; label: string }[]
 ) {
   canvas.width = width;
@@ -287,25 +287,23 @@ export function drawDetectionOverlay(
 
   cornerOrder.forEach(({ key, label }) => {
     const pt = corners[key];
-    const isDragging = draggingKey === key;
-    const baseR = Math.max(16, width * 0.02);
-    const r = isDragging ? baseR * 1.35 : baseR;
+    const r = Math.max(16, width * 0.02);
 
     ctx.beginPath();
-    ctx.arc(pt.x, pt.y, r + 5, 0, Math.PI * 2);
-    ctx.fillStyle = isDragging ? 'rgba(245, 158, 11, 0.35)' : 'rgba(16, 185, 129, 0.28)';
+    ctx.arc(pt.x, pt.y, r + 4, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.28)';
     ctx.fill();
 
     ctx.beginPath();
     ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-    ctx.fillStyle = isDragging ? '#f59e0b' : '#10b981';
+    ctx.fillStyle = '#10b981';
     ctx.fill();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2.5;
     ctx.stroke();
 
     ctx.fillStyle = '#ffffff';
-    ctx.font = `bold ${Math.max(11, baseR * 0.78)}px sans-serif`;
+    ctx.font = `bold ${Math.max(11, r * 0.78)}px sans-serif`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillText(label, pt.x, pt.y);
@@ -330,30 +328,13 @@ export function drawWarpedAnnotations(
   const ctx = canvas.getContext('2d')!;
   ctx.clearRect(0, 0, width, height);
 
-  // 1. Booklet ROI Box
+  // 1. Booklet Bubble Detection Rings
   const rx = roi.x * width;
   const ry = roi.y * height;
   const rw = roi.w * width;
   const rh = roi.h * height;
-
-  ctx.strokeStyle = '#0284c7';
-  ctx.lineWidth = 3;
-  ctx.setLineDash([6, 4]);
-  ctx.strokeRect(rx, ry, rw, rh);
-  ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(2, 132, 199, 0.08)';
-  ctx.fillRect(rx, ry, rw, rh);
-
-  ctx.fillStyle = '#0284c7';
-  ctx.fillRect(rx, ry - 22, rw, 22);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 12px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
   const activeSet = bOverride ?? bResult?.detectedSet ?? '?';
-  ctx.fillText(`BOOKLET [${activeSet}]`, rx + rw / 2, ry - 11);
-
- const centerRatioY = bResult?.detectedCenterYNorm ?? 0.38;
+  const centerRatioY = bResult?.detectedCenterYNorm ?? 0.38;
   const bubbleCenterY = ry + rh * centerRatioY;
   const bubbleRadius = Math.max(6, rw * 0.062);
   const centersX = getBookletBubbleCentersX(rw);
@@ -374,33 +355,7 @@ export function drawWarpedAnnotations(
     }
   });
 
-  // 2. Response Grid ROI Frame + Bottom-Right Resize Handle
-  const gx = activeGridRoi.x * width;
-  const gy = activeGridRoi.y * height;
-  const gw = activeGridRoi.w * width;
-  const gh = activeGridRoi.h * height;
-
-  ctx.strokeStyle = 'rgba(99, 102, 241, 0.75)';
-  ctx.lineWidth = 2;
-  ctx.setLineDash([5, 4]);
-  ctx.strokeRect(gx, gy, gw, gh);
-  ctx.setLineDash([]);
-
-  ctx.fillStyle = 'rgba(79, 70, 229, 0.9)';
-  ctx.fillRect(gx, gy - 18, 125, 18);
-  ctx.fillStyle = '#ffffff';
-  ctx.font = 'bold 10px sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText('GRID ROI (DRAG)', gx + 62, gy - 9);
-
-  const handleSize = 18;
-  ctx.fillStyle = '#4f46e5';
-  ctx.fillRect(gx + gw - handleSize, gy + gh - handleSize, handleSize, handleSize);
-  ctx.strokeStyle = '#ffffff';
-  ctx.lineWidth = 2;
-  ctx.strokeRect(gx + gw - handleSize, gy + gh - handleSize, handleSize, handleSize);
-
-  // 3. Question Response Bubble Rings
+  // 2. Question Response Bubble Rings
   if (renderBubbles && responses.length > 0) {
     const responseMap = new Map<number, QuestionResponseResult>();
     responses.forEach((r) => responseMap.set(r.questionNumber, r));

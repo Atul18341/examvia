@@ -1,5 +1,20 @@
-// lib/syncEngine.ts
-import { db, LocalExam, StudentRecord } from './db';
+import { db, LocalExam, StudentRecord, type AnswerKeysBySet, type BookletSetCode } from './db';
+
+const BOOKLET_SETS: BookletSetCode[] = ['A', 'B', 'C', 'D'];
+
+function normalizeAnswerKeysBySet(
+  raw?: AnswerKeysBySet | null
+): AnswerKeysBySet | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const normalized: AnswerKeysBySet = {};
+  for (const setCode of BOOKLET_SETS) {
+    const setMap = raw[setCode];
+    if (setMap && Object.keys(setMap).length > 0) {
+      normalized[setCode] = { ...setMap };
+    }
+  }
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
 
 const convertBlobToBase64 = (blob: Blob): Promise<string> => {
   return new Promise((resolve, reject) => {
@@ -174,6 +189,15 @@ export class ExamviaSyncEngine {
             continue;
           }
 
+          const mergedAnswerKeysBySet =
+            normalizeAnswerKeysBySet(remoteExam.answerKeysBySet) ??
+            normalizeAnswerKeysBySet(existingLocal?.answerKeysBySet);
+
+          const mergedAnswerKey =
+            remoteExam.answerKey && Object.keys(remoteExam.answerKey).length > 0
+              ? remoteExam.answerKey
+              : mergedAnswerKeysBySet?.A ?? existingLocal?.answerKey ?? {};
+
           examsToUpsert.push({
             ...existingLocal,
             ...remoteExam,
@@ -181,10 +205,8 @@ export class ExamviaSyncEngine {
               remoteExam.questionPaper && remoteExam.questionPaper.length > 0
                 ? remoteExam.questionPaper
                 : existingLocal?.questionPaper ?? [],
-            answerKey:
-              remoteExam.answerKey && Object.keys(remoteExam.answerKey).length > 0
-                ? remoteExam.answerKey
-                : existingLocal?.answerKey ?? {},
+            answerKey: mergedAnswerKey,
+            answerKeysBySet: mergedAnswerKeysBySet,
             syncStatus: 'synced',
           });
         }
@@ -278,11 +300,15 @@ export class ExamviaSyncEngine {
       let pushedCount = 0;
 
       if (totalPendingCount > 0) {
-        const sanitizedExams = pendingExams.map((exam) => ({
-          ...exam,
-          examSet: exam.enableSets ? 'default' : null,
-          clientTimestamp: exam.createdAt || Date.now(),
-        }));
+        const sanitizedExams = pendingExams.map((exam) => {
+          const normalizedSets = normalizeAnswerKeysBySet(exam.answerKeysBySet);
+          return {
+            ...exam,
+            answerKeysBySet: normalizedSets,
+            examSet: exam.enableSets ? 'A,B,C,D' : null,
+            clientTimestamp: exam.createdAt || Date.now(),
+          };
+        });
 
         // Push exams first
         if (sanitizedExams.length > 0) {

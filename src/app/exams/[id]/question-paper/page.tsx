@@ -22,6 +22,10 @@ import { Document, Page, Text, View, StyleSheet, pdf, PDFViewer, Font, Image } f
 import mammoth from 'mammoth';
 import QRCode from 'qrcode';
 
+type SetKey = 'SET_A' | 'SET_B' | 'SET_C' | 'SET_D';
+type SetLetter = 'A' | 'B' | 'C' | 'D';
+const SET_KEYS: SetKey[] = ['SET_A', 'SET_B', 'SET_C', 'SET_D'];
+
 interface QuestionItem {
   id: number;
   questionText: string;
@@ -74,7 +78,6 @@ const pdfStyles = StyleSheet.create({
     paddingBottom: 50,
     fontFamily: 'NotoSans',
   },
-  // Professional Header Container matching OMR sheet
   headerContainer: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -315,8 +318,13 @@ const RoughWorkPage = ({ examTitle, examSet }: { examTitle: string; examSet: str
     <View style={pdfStyles.roughWorkBox} />
 
     <View style={pdfStyles.footer} fixed>
-      <Text style={pdfStyles.footerText}>{examTitle} — ({examSet || 'SET-A'})</Text>
-      <Text style={pdfStyles.footerText} render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`} />
+      <Text style={pdfStyles.footerText}>
+        {examTitle} — ({examSet || 'SET-A'})
+      </Text>
+      <Text
+        style={pdfStyles.footerText}
+        render={({ pageNumber, totalPages }) => `Page ${pageNumber} of ${totalPages}`}
+      />
     </View>
   </Page>
 );
@@ -330,7 +338,14 @@ interface ExamPaperPDFProps {
   qrDataUrl: string;
 }
 
-const ExamPaperPDF = ({ exam, instructions, questions, examSet, orgProfile, qrDataUrl }: ExamPaperPDFProps) => {
+const ExamPaperPDF = ({
+  exam,
+  instructions,
+  questions,
+  examSet,
+  orgProfile,
+  qrDataUrl,
+}: ExamPaperPDFProps) => {
   const subjects =
     exam.subjects && exam.subjects.length > 0
       ? exam.subjects
@@ -398,7 +413,6 @@ const ExamPaperPDF = ({ exam, instructions, questions, examSet, orgProfile, qrDa
   return (
     <Document>
       <Page size="A4" style={pdfStyles.page}>
-        {/* Professional Header matching OMR Template (Logo, Organizing Body, Exam Name, QR Code) */}
         <View style={pdfStyles.headerContainer}>
           <View style={pdfStyles.logoBox}>
             {orgProfile.logoDataUri ? (
@@ -524,6 +538,9 @@ export default function CreateQuestionPaperPage() {
   const [downloading, setDownloading] = useState(false);
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
 
+  // Answer key upload scope: 'ALL_SETS' (A, B, C, D) or 'SPECIFIC_SET' (activeSet only)
+  const [keyUploadScope, setKeyUploadScope] = useState<'ALL_SETS' | 'SPECIFIC_SET'>('ALL_SETS');
+
   // Organization branding & QR state
   const [orgProfile, setOrgProfile] = useState({
     organizerName: "LET'S INSPIRE BIHAR MADHUBANI CHAPTER",
@@ -533,8 +550,8 @@ export default function CreateQuestionPaperPage() {
 
   // Multi-set state management & setting flag
   const [multiSetEnabled, setMultiSetEnabled] = useState<boolean>(true);
-  const [activeSet, setActiveSet] = useState<string>('SET_A');
-  const [allSetsQuestions, setAllSetsQuestions] = useState<Record<string, QuestionItem[]>>({
+  const [activeSet, setActiveSet] = useState<SetKey>('SET_A');
+  const [allSetsQuestions, setAllSetsQuestions] = useState<Record<SetKey, QuestionItem[]>>({
     SET_A: [],
     SET_B: [],
     SET_C: [],
@@ -569,7 +586,6 @@ export default function CreateQuestionPaperPage() {
   useEffect(() => {
     async function loadData() {
       try {
-        // Load organization branding profile from LocalStorage/DB
         const savedProfile = localStorage.getItem('examvia_org_profile');
         if (savedProfile) {
           const parsed = JSON.parse(savedProfile);
@@ -579,7 +595,6 @@ export default function CreateQuestionPaperPage() {
           });
         }
 
-        // Generate QR code data URL for verification
         const qrPayload = JSON.stringify({
           examId: examId,
           platform: 'Examvia-LYSS',
@@ -591,7 +606,6 @@ export default function CreateQuestionPaperPage() {
         });
         setQrDataUrl(dataUrl);
 
-        // Load exam record
         const record = await db.exams.get(examId);
         if (record) {
           setExam(record);
@@ -601,6 +615,9 @@ export default function CreateQuestionPaperPage() {
 
           const isMultiSet = record.enableSets !== undefined ? record.enableSets : true;
           setMultiSetEnabled(isMultiSet);
+          if (!isMultiSet) {
+            setKeyUploadScope('SPECIFIC_SET');
+          }
 
           const loadedAnswerKey = record.answerKey || {};
           let baseQuestions: QuestionItem[] = [];
@@ -635,17 +652,12 @@ export default function CreateQuestionPaperPage() {
             });
           }
 
-          const setVariants = {
-            SET_A: baseQuestions,
-            SET_B:
-              (record as any).allSetsQuestions?.SET_B ||
-              generateShuffledVariant(baseQuestions, 13),
-            SET_C:
-              (record as any).allSetsQuestions?.SET_C ||
-              generateShuffledVariant(baseQuestions, 29),
-            SET_D:
-              (record as any).allSetsQuestions?.SET_D ||
-              generateShuffledVariant(baseQuestions, 47),
+          const rawSets = (record as any).allSetsQuestions || {};
+          const setVariants: Record<SetKey, QuestionItem[]> = {
+            SET_A: rawSets.SET_A || baseQuestions,
+            SET_B: rawSets.SET_B || generateShuffledVariant(baseQuestions, 13),
+            SET_C: rawSets.SET_C || generateShuffledVariant(baseQuestions, 29),
+            SET_D: rawSets.SET_D || generateShuffledVariant(baseQuestions, 47),
           };
 
           setAllSetsQuestions(setVariants);
@@ -663,30 +675,32 @@ export default function CreateQuestionPaperPage() {
     }
   }, [examId]);
 
-  // Download Answer Key CSV Template
+  // Download Answer Key CSV Template matching current upload scope ('ALL_SETS' or 'SPECIFIC_SET')
   const handleDownloadAnswerKeyTemplate = () => {
     if (!exam) return;
-    const headers = multiSetEnabled
-      ? ['Question No', 'Set A', 'Set B', 'Set C', 'Set D']
-      : ['Question No', 'Answer'];
 
-    const currentSets = {
+    const currentSets: Record<SetKey, QuestionItem[]> = {
       ...allSetsQuestions,
       [activeSet]: questions,
     };
 
     const total = Math.max(questions.length, exam.totalQuestions || 0);
+    const useAllSetsTemplate = multiSetEnabled && keyUploadScope === 'ALL_SETS';
+    const headers = useAllSetsTemplate
+      ? ['Question No', 'Set A', 'Set B', 'Set C', 'Set D']
+      : ['Question No', 'Answer'];
+
     const rows: string[][] = [];
 
     for (let i = 1; i <= total; i++) {
-      const getAns = (setKey: string) => {
+      const getAns = (setKey: SetKey) => {
         const found = currentSets[setKey]?.find((q) => q.id === i);
         return found?.correctAnswer && found.correctAnswer !== 'Select Correct Option'
           ? found.correctAnswer
           : '';
       };
 
-      if (multiSetEnabled) {
+      if (useAllSetsTemplate) {
         rows.push([String(i), getAns('SET_A'), getAns('SET_B'), getAns('SET_C'), getAns('SET_D')]);
       } else {
         rows.push([String(i), getAns(activeSet)]);
@@ -697,15 +711,16 @@ export default function CreateQuestionPaperPage() {
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
+    const scopeSuffix = useAllSetsTemplate ? 'AllSets_A_to_D' : activeSet;
     link.href = url;
-    link.download = `${exam.examTitle.replace(/\s+/g, '_')}_AnswerKey_Template.csv`;
+    link.download = `${exam.examTitle.replace(/\s+/g, '_')}_AnswerKey_${scopeSuffix}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // Handle Answer Key CSV Upload and Save Immediately to IndexedDB
+  // Handle Answer Key CSV Upload for either ALL_SETS (A-D) or SPECIFIC_SET (activeSet)
   const handleAnswerKeyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !exam) return;
@@ -726,22 +741,23 @@ export default function CreateQuestionPaperPage() {
       const qCol = headers.findIndex(
         (h) => h.includes('q') || h.includes('no') || h.includes('num')
       );
-      const setACol = headers.findIndex(
-        (h) => h === 'set a' || h === 'set_a' || h === 'a' || h.includes('answer')
-      );
+      const ansCol = headers.findIndex((h) => h === 'answer' || h === 'ans' || h.includes('correct'));
+      const setACol = headers.findIndex((h) => h === 'set a' || h === 'set_a' || h === 'a');
       const setBCol = headers.findIndex((h) => h === 'set b' || h === 'set_b' || h === 'b');
       const setCCol = headers.findIndex((h) => h === 'set c' || h === 'set_c' || h === 'c');
       const setDCol = headers.findIndex((h) => h === 'set d' || h === 'set_d' || h === 'd');
 
-      if (qCol === -1 || setACol === -1) {
+      const primaryAnswerCol = setACol !== -1 ? setACol : ansCol;
+
+      if (qCol === -1 || primaryAnswerCol === -1) {
         alert(
-          'Invalid CSV headers. Use "Question No, Answer" or "Question No, Set A, Set B, Set C, Set D".'
+          'Invalid CSV headers. Use "Question No, Answer" (for a single set) or "Question No, Set A, Set B, Set C, Set D" (for all sets).'
         );
         return;
       }
 
-      const validOpts = new Set(['A', 'B', 'C', 'D']);
-      const parsedMap: Record<string, Record<number, 'A' | 'B' | 'C' | 'D'>> = {
+      const validOpts = new Set<SetLetter>(['A', 'B', 'C', 'D']);
+      const parsedBySet: Record<SetKey, Record<number, SetLetter>> = {
         SET_A: {},
         SET_B: {},
         SET_C: {},
@@ -749,7 +765,7 @@ export default function CreateQuestionPaperPage() {
       };
 
       let maxQNum = questions.length;
-      let importedCount = 0;
+      let parsedEntries = 0;
 
       for (let i = 1; i < lines.length; i++) {
         const cols = parseCsvLine(lines[i]);
@@ -757,31 +773,51 @@ export default function CreateQuestionPaperPage() {
         if (isNaN(qNum) || qNum <= 0) continue;
         if (qNum > maxQNum) maxQNum = qNum;
 
-        const ansA = (cols[setACol] || '').trim().toUpperCase();
-        const ansB = setBCol !== -1 ? (cols[setBCol] || '').trim().toUpperCase() : '';
-        const ansC = setCCol !== -1 ? (cols[setCCol] || '').trim().toUpperCase() : '';
-        const ansD = setDCol !== -1 ? (cols[setDCol] || '').trim().toUpperCase() : '';
+        const valA = (cols[primaryAnswerCol] || '').trim().toUpperCase() as SetLetter;
+        const valB = (setBCol !== -1 ? cols[setBCol] || '' : '').trim().toUpperCase() as SetLetter;
+        const valC = (setCCol !== -1 ? cols[setCCol] || '' : '').trim().toUpperCase() as SetLetter;
+        const valD = (setDCol !== -1 ? cols[setDCol] || '' : '').trim().toUpperCase() as SetLetter;
 
-        if (validOpts.has(ansA)) {
-          parsedMap.SET_A[qNum] = ansA as 'A' | 'B' | 'C' | 'D';
-          importedCount++;
+        if (keyUploadScope === 'SPECIFIC_SET') {
+          const targetVal =
+            activeSet === 'SET_B' && validOpts.has(valB)
+              ? valB
+              : activeSet === 'SET_C' && validOpts.has(valC)
+              ? valC
+              : activeSet === 'SET_D' && validOpts.has(valD)
+              ? valD
+              : valA;
+
+          if (validOpts.has(targetVal)) {
+            parsedBySet[activeSet][qNum] = targetVal;
+            parsedEntries++;
+          }
+        } else {
+          if (validOpts.has(valA)) {
+            parsedBySet.SET_A[qNum] = valA;
+            parsedEntries++;
+          }
+          if (validOpts.has(valB)) {
+            parsedBySet.SET_B[qNum] = valB;
+            parsedEntries++;
+          }
+          if (validOpts.has(valC)) {
+            parsedBySet.SET_C[qNum] = valC;
+            parsedEntries++;
+          }
+          if (validOpts.has(valD)) {
+            parsedBySet.SET_D[qNum] = valD;
+            parsedEntries++;
+          }
         }
-        if (validOpts.has(ansB)) parsedMap.SET_B[qNum] = ansB as 'A' | 'B' | 'C' | 'D';
-        if (validOpts.has(ansC)) parsedMap.SET_C[qNum] = ansC as 'A' | 'B' | 'C' | 'D';
-        if (validOpts.has(ansD)) parsedMap.SET_D[qNum] = ansD as 'A' | 'B' | 'C' | 'D';
       }
 
-      if (importedCount === 0 && Object.keys(parsedMap.SET_B).length === 0) {
-        alert('No valid A/B/C/D answers found in the uploaded CSV.');
+      if (parsedEntries === 0) {
+        alert('No valid A, B, C, or D answers found in the uploaded CSV.');
         return;
       }
 
-      const hasMultiSetColumns =
-        Object.keys(parsedMap.SET_B).length > 0 ||
-        Object.keys(parsedMap.SET_C).length > 0 ||
-        Object.keys(parsedMap.SET_D).length > 0;
-
-      const currentSets = {
+      const currentSets: Record<SetKey, QuestionItem[]> = {
         ...allSetsQuestions,
         [activeSet]: questions,
       };
@@ -801,51 +837,53 @@ export default function CreateQuestionPaperPage() {
 
       const applyAnswersToSet = (
         arr: QuestionItem[],
-        ansRecord: Record<number, 'A' | 'B' | 'C' | 'D'>
+        ansMap: Record<number, SetLetter>
       ): QuestionItem[] =>
         ensureLength(arr).map((q) => ({
           ...q,
-          correctAnswer: ansRecord[q.id] ?? q.correctAnswer ?? 'Select Correct Option',
+          correctAnswer: ansMap[q.id] ?? q.correctAnswer ?? 'Select Correct Option',
         }));
 
-      const updatedSets: Record<string, QuestionItem[]> = {
-        SET_A: applyAnswersToSet(currentSets.SET_A, parsedMap.SET_A),
-        SET_B: applyAnswersToSet(
-          currentSets.SET_B,
-          hasMultiSetColumns ? parsedMap.SET_B : activeSet === 'SET_B' ? parsedMap.SET_A : {}
-        ),
-        SET_C: applyAnswersToSet(
-          currentSets.SET_C,
-          hasMultiSetColumns ? parsedMap.SET_C : activeSet === 'SET_C' ? parsedMap.SET_A : {}
-        ),
-        SET_D: applyAnswersToSet(
-          currentSets.SET_D,
-          hasMultiSetColumns ? parsedMap.SET_D : activeSet === 'SET_D' ? parsedMap.SET_A : {}
-        ),
-      };
+      const updatedSets: Record<SetKey, QuestionItem[]> =
+        keyUploadScope === 'SPECIFIC_SET'
+          ? {
+              ...currentSets,
+              [activeSet]: applyAnswersToSet(currentSets[activeSet], parsedBySet[activeSet]),
+            }
+          : {
+              SET_A: applyAnswersToSet(currentSets.SET_A, parsedBySet.SET_A),
+              SET_B: applyAnswersToSet(currentSets.SET_B, parsedBySet.SET_B),
+              SET_C: applyAnswersToSet(currentSets.SET_C, parsedBySet.SET_C),
+              SET_D: applyAnswersToSet(currentSets.SET_D, parsedBySet.SET_D),
+            };
 
-      const multiSetAnswerKeys: Record<string, Record<number, string>> = {
+      const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
         SET_A: {},
         SET_B: {},
         SET_C: {},
         SET_D: {},
       };
 
-      Object.entries(updatedSets).forEach(([setKey, setQs]) => {
-        setQs.forEach((q) => {
+      SET_KEYS.forEach((setKey) => {
+        updatedSets[setKey].forEach((q) => {
           if (q.correctAnswer && q.correctAnswer !== 'Select Correct Option') {
             multiSetAnswerKeys[setKey][q.id] = q.correctAnswer;
           }
         });
       });
 
-      const resolvedEnableSets = hasMultiSetColumns ? true : multiSetEnabled;
+      const answerKeysBySet = {
+        A: multiSetAnswerKeys.SET_A,
+        B: multiSetAnswerKeys.SET_B,
+        C: multiSetAnswerKeys.SET_C,
+        D: multiSetAnswerKeys.SET_D,
+      };
+
       const updatedExam: LocalExam = {
         ...exam,
-        enableSets: resolvedEnableSets,
         totalQuestions: updatedSets.SET_A.length,
         questionPaper: updatedSets.SET_A,
-        answerKey: hasMultiSetColumns
+        answerKey: multiSetEnabled
           ? {
               ...multiSetAnswerKeys.SET_A,
               A: multiSetAnswerKeys.SET_A,
@@ -853,7 +891,8 @@ export default function CreateQuestionPaperPage() {
               C: multiSetAnswerKeys.SET_C,
               D: multiSetAnswerKeys.SET_D,
             }
-          : multiSetAnswerKeys.SET_A,
+          : multiSetAnswerKeys[activeSet],
+        answerKeysBySet,
         answerKeys: multiSetAnswerKeys,
         allSetsQuestions: updatedSets,
         instructions,
@@ -864,14 +903,17 @@ export default function CreateQuestionPaperPage() {
       await db.exams.put(updatedExam);
 
       setExam(updatedExam);
-      setMultiSetEnabled(resolvedEnableSets);
       setAllSetsQuestions(updatedSets);
-      setQuestions(updatedSets[activeSet] || updatedSets.SET_A);
+      setQuestions(updatedSets[activeSet]);
 
+      const scopeMsg =
+        keyUploadScope === 'SPECIFIC_SET'
+          ? `for ${activeSet.replace('_', ' ')}`
+          : 'across all sets (A–D)';
       alert(
-        `Answer key uploaded (${importedCount} answers${
-          hasMultiSetColumns ? ', Sets A–D' : ''
-        }) and saved to local database!`
+        `Uploaded ${parsedEntries} answer key entr${
+          parsedEntries === 1 ? 'y' : 'ies'
+        } ${scopeMsg} and saved to local database!`
       );
     } catch (err) {
       console.error('Failed to import answer key CSV:', err);
@@ -978,15 +1020,11 @@ export default function CreateQuestionPaperPage() {
       }));
 
       if (indexedQuestions.length > 0) {
-        const newSetB = generateShuffledVariant(indexedQuestions, 13);
-        const newSetC = generateShuffledVariant(indexedQuestions, 29);
-        const newSetD = generateShuffledVariant(indexedQuestions, 47);
-
-        const updatedVariants = {
+        const updatedVariants: Record<SetKey, QuestionItem[]> = {
           SET_A: indexedQuestions,
-          SET_B: newSetB,
-          SET_C: newSetC,
-          SET_D: newSetD,
+          SET_B: generateShuffledVariant(indexedQuestions, 13),
+          SET_C: generateShuffledVariant(indexedQuestions, 29),
+          SET_D: generateShuffledVariant(indexedQuestions, 47),
         };
 
         setAllSetsQuestions(updatedVariants);
@@ -1008,7 +1046,7 @@ export default function CreateQuestionPaperPage() {
     }
   };
 
-  const handleSetActiveSet = (setKey: string) => {
+  const handleSetActiveSet = (setKey: SetKey) => {
     setAllSetsQuestions((prev) => ({
       ...prev,
       [activeSet]: questions,
@@ -1050,42 +1088,50 @@ export default function CreateQuestionPaperPage() {
     setSaving(true);
 
     try {
-      const currentSets = {
+      const currentSets: Record<SetKey, QuestionItem[]> = {
         ...allSetsQuestions,
         [activeSet]: questions,
       };
 
-      const multiSetAnswerKeys: Record<string, Record<number, string>> = {
+      const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
         SET_A: {},
         SET_B: {},
         SET_C: {},
         SET_D: {},
       };
 
-      Object.entries(currentSets).forEach(([setKey, setQs]) => {
-        setQs.forEach((q) => {
+      SET_KEYS.forEach((setKey) => {
+        currentSets[setKey].forEach((q) => {
           if (q.correctAnswer && q.correctAnswer !== 'Select Correct Option') {
             multiSetAnswerKeys[setKey][q.id] = q.correctAnswer;
           }
         });
       });
 
+      const answerKeysBySet = {
+        A: multiSetAnswerKeys.SET_A,
+        B: multiSetAnswerKeys.SET_B,
+        C: multiSetAnswerKeys.SET_C,
+        D: multiSetAnswerKeys.SET_D,
+      };
+
       const updatedExam: LocalExam = {
         ...exam,
-        totalQuestions: questions.length,
-        questionPaper: questions,
+        totalQuestions: currentSets.SET_A.length,
+        questionPaper: currentSets.SET_A,
         answerKey: multiSetEnabled
           ? {
-              ...multiSetAnswerKeys['SET_A'],
-              A: multiSetAnswerKeys['SET_A'],
-              B: multiSetAnswerKeys['SET_B'],
-              C: multiSetAnswerKeys['SET_C'],
-              D: multiSetAnswerKeys['SET_D'],
+              ...multiSetAnswerKeys.SET_A,
+              A: multiSetAnswerKeys.SET_A,
+              B: multiSetAnswerKeys.SET_B,
+              C: multiSetAnswerKeys.SET_C,
+              D: multiSetAnswerKeys.SET_D,
             }
-          : multiSetAnswerKeys['SET_A'],
+          : multiSetAnswerKeys[activeSet],
+        answerKeysBySet,
         answerKeys: multiSetAnswerKeys,
         allSetsQuestions: currentSets,
-        instructions: instructions,
+        instructions,
         examSet: activeSet,
         syncStatus: 'pending',
       } as LocalExam;
@@ -1163,7 +1209,6 @@ export default function CreateQuestionPaperPage() {
 
   return (
     <div className="w-full min-h-screen px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6 bg-gradient-to-br from-slate-50 via-slate-100/50 to-indigo-50/20 font-sans">
-      {/* Hidden file inputs for Question Doc (.docx, .csv, .txt, .md) and Answer Key (.csv) */}
       <input
         type="file"
         ref={fileInputRef}
@@ -1197,14 +1242,13 @@ export default function CreateQuestionPaperPage() {
               {exam.examTitle}
             </h1>
             <p className="text-xs font-medium text-slate-500 mt-0.5">
-              Configure questions, upload question docs or answer keys, and preview print-ready
-              booklets.
+              Configure questions, upload question docs or answer keys (all sets or active set), and
+              preview print-ready booklets.
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2.5 w-full sm:w-auto justify-end flex-wrap">
-          {/* Upload Question Document Button */}
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -1214,7 +1258,20 @@ export default function CreateQuestionPaperPage() {
             <span>Upload Doc</span>
           </button>
 
-          {/* Download Answer Key CSV Template Button */}
+          {multiSetEnabled && (
+            <select
+              value={keyUploadScope}
+              onChange={(e) =>
+                setKeyUploadScope(e.target.value as 'ALL_SETS' | 'SPECIFIC_SET')
+              }
+              aria-label="Answer key upload scope"
+              className="px-3 py-3 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-2xl text-slate-900 font-black text-xs uppercase focus:outline-none focus:ring-2 focus:ring-amber-500 cursor-pointer"
+            >
+              <option value="ALL_SETS">All Sets (A–D)</option>
+              <option value="SPECIFIC_SET">Only {activeSet.replace('_', ' ')}</option>
+            </select>
+          )}
+
           <button
             type="button"
             onClick={handleDownloadAnswerKeyTemplate}
@@ -1225,14 +1282,17 @@ export default function CreateQuestionPaperPage() {
             <span>Key Template</span>
           </button>
 
-          {/* Upload Answer Key CSV Button */}
           <button
             type="button"
             onClick={() => answerKeyInputRef.current?.click()}
             className="flex-1 sm:flex-none flex items-center justify-center gap-2 bg-amber-500 hover:bg-amber-600 text-white px-4 py-3 rounded-2xl font-black uppercase tracking-wider text-xs shadow-md shadow-amber-500/25 transition-all cursor-pointer"
           >
             <KeyRound size={15} />
-            <span>Upload Answer Key</span>
+            <span>
+              {multiSetEnabled && keyUploadScope === 'SPECIFIC_SET'
+                ? `Upload ${activeSet.replace('_', ' ')} Key`
+                : 'Upload Answer Key'}
+            </span>
           </button>
 
           <button
@@ -1261,13 +1321,13 @@ export default function CreateQuestionPaperPage() {
         </div>
       </div>
 
-      {/* Multi-Set Tabs Bar (Rendered ONLY if multiSetEnabled is true) */}
+      {/* Multi-Set Tabs Bar */}
       {multiSetEnabled && (
         <div className="w-full bg-white/95 backdrop-blur-md p-3 rounded-3xl shadow-lg shadow-slate-200/30 border border-slate-200/80 flex items-center gap-2 overflow-x-auto">
           <div className="flex items-center gap-2 px-3 text-slate-400 font-black text-xs uppercase tracking-widest shrink-0">
             <Layers size={15} className="text-indigo-600" /> Booklet Sets:
           </div>
-          {['SET_A', 'SET_B', 'SET_C', 'SET_D'].map((setKey) => (
+          {SET_KEYS.map((setKey) => (
             <button
               key={setKey}
               onClick={() => handleSetActiveSet(setKey)}
@@ -1283,9 +1343,8 @@ export default function CreateQuestionPaperPage() {
         </div>
       )}
 
-      {/* Main Split Layout: Form on Left, Live PDF Previewer with Conditional Dropdown on Right */}
+      {/* Main Split Layout */}
       <div className="w-full grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
-        {/* Left Side: Exam Set Input, Instructions Card & Question Fields List */}
         <div className="w-full xl:col-span-7 flex flex-col gap-5">
           <div className="bg-white/95 backdrop-blur-md p-5 sm:p-6 rounded-3xl shadow-xl shadow-slate-200/40 border border-slate-200/80 space-y-4">
             <div>
@@ -1400,7 +1459,7 @@ export default function CreateQuestionPaperPage() {
           )}
         </div>
 
-        {/* Right Side: Live Interactive PDF Preview Panel with Conditional Set Dropdown */}
+        {/* Right Side: Live Interactive PDF Preview Panel */}
         <div className="w-full xl:col-span-5 flex flex-col gap-4 sticky top-6">
           <div className="flex items-center justify-between px-1 bg-white/95 backdrop-blur-md p-3.5 rounded-2xl shadow-sm border border-slate-200/80">
             <div className="flex items-center gap-2">
@@ -1413,7 +1472,7 @@ export default function CreateQuestionPaperPage() {
             {multiSetEnabled && (
               <select
                 value={activeSet}
-                onChange={(e) => handleSetActiveSet(e.target.value)}
+                onChange={(e) => handleSetActiveSet(e.target.value as SetKey)}
                 className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 border border-slate-300 rounded-xl text-slate-900 font-black text-xs uppercase focus:outline-none focus:ring-2 focus:ring-indigo-600 cursor-pointer shadow-2xs transition"
               >
                 <option value="SET_A">Set A (Master)</option>

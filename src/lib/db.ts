@@ -1,6 +1,10 @@
 // lib/db.ts
 import Dexie, { Table } from 'dexie';
 
+export type BookletSetCode = 'A' | 'B' | 'C' | 'D';
+export type AnswerKeyMap = Record<number, string>;
+export type AnswerKeysBySet = Partial<Record<BookletSetCode, AnswerKeyMap>>;
+
 export interface QuestionItem {
   id: number;
   questionText: string;
@@ -21,7 +25,8 @@ export interface LocalExam {
   subjects: { name: string; questionsCount: number; cutoff: number }[];
   totalQuestions: number;
   questionPaper?: QuestionItem[];
-  answerKey?: Record<number, string>;
+  answerKey?: AnswerKeyMap;
+  answerKeysBySet?: AnswerKeysBySet;
   instructions?: string;
   createdAt: string;
   syncStatus?: 'pending' | 'synced';
@@ -35,7 +40,7 @@ export interface StudentRecord {
   attendance?: 'present' | 'absent';
   checkedIn: boolean;
   checkInTime?: string;
-  bookletSet?: 'A' | 'B' | 'C' | 'D';
+  bookletSet?: BookletSetCode;
   submittedAt?: string;
   omrScanned: boolean;
   omrImageUrl?: string;
@@ -60,6 +65,7 @@ export interface PendingScan {
 export interface ExamKey {
   examId: string;
   correctAnswers: Record<string, string>;
+  answerKeysBySet?: AnswerKeysBySet;
   syncStatus?: 'pending' | 'synced';
 }
 
@@ -75,7 +81,7 @@ export class ExamViaDatabase extends Dexie {
       scans: '++id, examId, studentRoll, syncStatus, synced',
       keys: 'examId, syncStatus',
       exams: 'id, examTitle, examMode, createdAt, syncStatus',
-      studentRecords: 'id, examId, rollNo, syncStatus'
+      studentRecords: 'id, examId, rollNo, syncStatus',
     });
   }
 }

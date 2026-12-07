@@ -251,7 +251,6 @@ export function warpPerspective(
   dstCanvas: HTMLCanvasElement,
   corners: DetectedCorners
 ) {
-  // Exact A4 corner-center span in OMRTemplate.tsx: 559pt width x 691pt height -> 1000 x 1236
   const outW = 1000;
   const outH = 1236;
   dstCanvas.width = outW;
@@ -315,78 +314,11 @@ export function warpPerspective(
 }
 
 /**
- * Auto-calibrate booklet ROI (`seriesBox`) and response grid ROI (`responseGridBox`)
- * using the solid dark `metaBar` (#0f172a) in OMRTemplate.tsx.
- */
-export function autoDetectLayoutBoundsFromMetaBar(
-  warpedCanvas: HTMLCanvasElement
-): { grid: NormalizedRect; booklet: NormalizedRect } | null {
-  const ctx = warpedCanvas.getContext('2d')!;
-  const W = warpedCanvas.width;
-  const H = warpedCanvas.height;
-  const imgData = ctx.getImageData(0, 0, W, H).data;
-
-  const startY = Math.floor(H * 0.16);
-  const endY = Math.floor(H * 0.34);
-  const sampleStartX = Math.floor(W * 0.05);
-  const sampleEndX = Math.floor(W * 0.95);
-  const sampleSpan = sampleEndX - sampleStartX;
-
-  let metaBarTopY = -1;
-  let metaBarBottomY = -1;
-  let inMetaBar = false;
-
-  for (let y = startY; y <= endY; y++) {
-    let darkCount = 0;
-    for (let x = sampleStartX; x < sampleEndX; x += 2) {
-      const idx = (y * W + x) * 4;
-      const lum = (imgData[idx] * 77 + imgData[idx + 1] * 150 + imgData[idx + 2] * 29) >> 8;
-      if (lum < 80) darkCount++;
-    }
-    const darkRatio = darkCount / (sampleSpan / 2);
-
-    if (darkRatio > 0.70) {
-      if (!inMetaBar) metaBarTopY = y;
-      inMetaBar = true;
-      metaBarBottomY = y;
-    } else if (inMetaBar && darkRatio < 0.35) {
-      break;
-    }
-  }
-
-  if (metaBarTopY === -1 || metaBarBottomY === -1) return null;
-
-  // Response grid remains unchanged
-  const gridTopNorm = Math.min(0.32, (metaBarBottomY + 13) / H);
-  const gridHeightNorm = 507 / 691;
-
-  // Shifted slightly upward (bookletHeightNorm increased to 0.154 so top starts ~11px higher)
-  const bookletBottomNorm = Math.max(0.18, (metaBarTopY - 8) / H);
-  const bookletHeightNorm = 0.154;
-  const bookletTopNorm = Math.max(0.075, bookletBottomNorm - bookletHeightNorm);
-
-  return {
-    grid: {
-      x: -0.005,
-      y: Number(gridTopNorm.toFixed(4)),
-      w: 1.010,
-      h: Number(Math.min(0.990 - gridTopNorm, gridHeightNorm).toFixed(4)),
-    },
-    booklet: {
-      x: 0.832,
-      y: Number(bookletTopNorm.toFixed(4)),
-      w: 0.166,
-      h: Number((bookletBottomNorm - bookletTopNorm).toFixed(4)),
-    },
-  };
-}
-
-/**
- * Helper: Compute exact X centers for the 4 `seriesCircle` bubbles inside `seriesBox`
- * accounting for `padding: 4pt` (`~7px`) and `justifyContent: 'space-around'`.
+ * Compute exact X centers for the 4 booklet bubbles inside the booklet region
+ * accounting for `padding: 4pt` and `justifyContent: 'space-around'`.
  */
 export function getBookletBubbleCentersX(rw: number): number[] {
-  const padPx = Math.round(rw * 0.065); // ~4pt padding on each side of ~105pt box
+  const padPx = Math.round(rw * 0.065);
   const innerW = Math.max(20, rw - padPx * 2);
   return [0, 1, 2, 3].map((idx) => Math.round(padPx + ((2 * idx + 1) / 8) * innerW));
 }
@@ -411,13 +343,9 @@ export function detectBookletSet(
     gray[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
   }
 
-  // `seriesCircle` is 13x13pt inside ~105pt box width -> radius 6.5pt -> ~0.062 * rw
   const bubbleRadius = Math.max(6, Math.round(rw * 0.062));
   const centersX = getBookletBubbleCentersX(rw);
 
-  // In OMRTemplate.tsx, `seriesBoxTitleContainer` ("BOOKLET / पुस्तिका") takes the top ~26%
-  // and `seriesBubbleContainer` sits immediately below it (~32% to 58% of `seriesBox` height).
-  // Restricting search to [0.28 * rh, 0.62 * rh] avoids both the top title and bottom border.
   let bestCenterY = Math.round(rh * 0.38);
   let bestRowSignal = -1;
 
@@ -447,7 +375,6 @@ export function detectBookletSet(
     }
   }
 
-  // Sample clean white background in the empty lower half of `seriesBox` (below the 4 circles)
   let bgSum = 0;
   let bgCount = 0;
   const sampleBgY = Math.min(rh - 5, bestCenterY + bubbleRadius + 8);

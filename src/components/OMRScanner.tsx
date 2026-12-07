@@ -13,13 +13,11 @@ import {
   type CalculatedOMRResult,
   type CornerKey,
   type DetectedCorners,
-  type NormalizedRect,
   type OMRScannerProps,
   type OptionLetter,
   type PresentStudentOption,
   type QuestionResponseResult,
   type QuestionStatus,
-  type WarpedDragTarget,
 } from './omr-scanner/types';
 import {
   normalizeAnswerMap,
@@ -30,7 +28,6 @@ import {
   binarizeImage,
   findCornerMarkers,
   warpPerspective,
-  autoDetectLayoutBoundsFromMetaBar,
   detectBookletSet,
   screenToCanvasCoords,
 } from './omr-scanner/geometryAndWarp';
@@ -48,7 +45,6 @@ import ResultMappingSection from './omr-scanner/ResultMappingSection';
 export { normalizeAnswerMap, extractAnswersFromQuestions };
 export type {
   DetectedCorners,
-  NormalizedRect,
   OptionLetter,
   BookletSetCode,
   QuestionStatus,
@@ -94,16 +90,12 @@ export default function OMRScanner({
   const [activeAnswerKey, setActiveAnswerKey] = useState<AnswerKeyMap>(answerKey || {});
   const [keySourceLabel, setKeySourceLabel] = useState<string>('Default');
 
-  const [bookletRoi, setBookletRoi] = useState<NormalizedRect>(DEFAULT_BOOKLET_ROI);
-  const [gridRoi, setGridRoi] = useState<NormalizedRect>(DEFAULT_RESPONSE_GRID_ROI);
-  const [warpedDragTarget, setWarpedDragTarget] = useState<WarpedDragTarget>(null);
   const [bookletResult, setBookletResult] = useState<BookletDetectionResult | null>(null);
   const [manualBookletOverride, setManualBookletOverride] = useState<OptionLetter | null>(null);
 
   const [questionResponses, setQuestionResponses] = useState<QuestionResponseResult[]>([]);
   const [calculatedResult, setCalculatedResult] = useState<CalculatedOMRResult | null>(null);
   const [showBubbleOverlay, setShowBubbleOverlay] = useState<boolean>(true);
-  const [autoSnapEnabled, setAutoSnapEnabled] = useState<boolean>(true);
 
   const [presentStudents, setPresentStudents] = useState<PresentStudentOption[]>([]);
   const [selectedStudentId, setSelectedStudentId] = useState<string>('');
@@ -269,31 +261,13 @@ export default function OMRScanner({
     if (detectedCorners && warpedCanvas) {
       warpPerspective(srcCanvas, warpedCanvas, detectedCorners);
 
-      let effectiveGridRoi = gridRoi;
-      let effectiveBookletRoi = bookletRoi;
-
-      if (autoSnapEnabled) {
-        const snapped = autoDetectLayoutBoundsFromMetaBar(warpedCanvas);
-        if (snapped) {
-          effectiveGridRoi = snapped.grid;
-          effectiveBookletRoi = snapped.booklet;
-          if (
-            Math.abs(snapped.grid.y - gridRoi.y) > 0.002 ||
-            Math.abs(snapped.booklet.y - bookletRoi.y) > 0.002
-          ) {
-            setGridRoi(snapped.grid);
-            setBookletRoi(snapped.booklet);
-          }
-        }
-      }
-
-      const bResult = detectBookletSet(warpedCanvas, effectiveBookletRoi);
+      const bResult = detectBookletSet(warpedCanvas, DEFAULT_BOOKLET_ROI);
       setBookletResult(bResult);
 
       const qResults = detectQuestionResponses(
         warpedCanvas,
         totalQuestions,
-        effectiveGridRoi,
+        DEFAULT_RESPONSE_GRID_ROI,
         activeAnswerKey
       );
       setQuestionResponses(qResults);
@@ -303,8 +277,8 @@ export default function OMRScanner({
           warpedOverlay,
           warpedCanvas.width,
           warpedCanvas.height,
-          effectiveBookletRoi,
-          effectiveGridRoi,
+          DEFAULT_BOOKLET_ROI,
+          DEFAULT_RESPONSE_GRID_ROI,
           bResult,
           manualBookletOverride,
           qResults,
@@ -348,9 +322,6 @@ export default function OMRScanner({
     detectedCorners,
     activeDragCorner,
     capturedImage,
-    bookletRoi,
-    gridRoi,
-    autoSnapEnabled,
     manualBookletOverride,
     totalQuestions,
     activeAnswerKey,
@@ -403,100 +374,6 @@ export default function OMRScanner({
     setStatusMessage('Corner updated! Scroll down and click "Calculate Result" to grade.');
   };
 
-  const handleWarpedOverlayPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const canvas = warpedOverlayRef.current;
-    if (!canvas) return;
-    const pt = screenToCanvasCoords(canvas, e.clientX, e.clientY);
-    if (!pt) return;
-
-    const nx = pt.x / canvas.width;
-    const ny = pt.y / canvas.height;
-
-    const brX = gridRoi.x + gridRoi.w;
-    const brY = gridRoi.y + gridRoi.h;
-    if (Math.hypot(nx - brX, ny - brY) <= 0.035) {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setAutoSnapEnabled(false);
-      setCalculatedResult(null);
-      setWarpedDragTarget({ type: 'gridBottomRight' });
-      return;
-    }
-
-    const pad = 0.025;
-    if (
-      nx >= bookletRoi.x - pad &&
-      nx <= bookletRoi.x + bookletRoi.w + pad &&
-      ny >= bookletRoi.y - pad &&
-      ny <= bookletRoi.y + bookletRoi.h + pad
-    ) {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setAutoSnapEnabled(false);
-      setManualBookletOverride(null);
-      setCalculatedResult(null);
-      setWarpedDragTarget({
-        type: 'booklet',
-        offsetX: nx - bookletRoi.x,
-        offsetY: ny - bookletRoi.y,
-      });
-      return;
-    }
-
-    if (
-      nx >= gridRoi.x &&
-      nx <= gridRoi.x + gridRoi.w &&
-      ny >= gridRoi.y - 0.025 &&
-      ny <= gridRoi.y + gridRoi.h
-    ) {
-      e.currentTarget.setPointerCapture(e.pointerId);
-      setAutoSnapEnabled(false);
-      setCalculatedResult(null);
-      setWarpedDragTarget({
-        type: 'gridMove',
-        offsetX: nx - gridRoi.x,
-        offsetY: ny - gridRoi.y,
-      });
-    }
-  };
-
-  const handleWarpedOverlayPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!warpedDragTarget) return;
-    const canvas = warpedOverlayRef.current;
-    if (!canvas) return;
-    const pt = screenToCanvasCoords(canvas, e.clientX, e.clientY);
-    if (!pt) return;
-
-    const nx = pt.x / canvas.width;
-    const ny = pt.y / canvas.height;
-
-    if (warpedDragTarget.type === 'booklet') {
-      setBookletRoi((prev) => ({
-        ...prev,
-        x: Math.max(0, Math.min(1 - prev.w, nx - warpedDragTarget.offsetX)),
-        y: Math.max(0, Math.min(1 - prev.h, ny - warpedDragTarget.offsetY)),
-      }));
-    } else if (warpedDragTarget.type === 'gridMove') {
-      setGridRoi((prev) => ({
-        ...prev,
-        x: Math.max(0, Math.min(1 - prev.w, nx - warpedDragTarget.offsetX)),
-        y: Math.max(0.15, Math.min(1 - prev.h, ny - warpedDragTarget.offsetY)),
-      }));
-    } else if (warpedDragTarget.type === 'gridBottomRight') {
-      setGridRoi((prev) => ({
-        ...prev,
-        w: Math.max(0.4, Math.min(1 - prev.x, nx - prev.x)),
-        h: Math.max(0.3, Math.min(1 - prev.y, ny - prev.y)),
-      }));
-    }
-  };
-
-  const handleWarpedOverlayPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (!warpedDragTarget) return;
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    setWarpedDragTarget(null);
-  };
-
   const handleManualResponseChange = (qNum: number, newOption: QuestionStatus) => {
     setCalculatedResult(null);
     setQuestionResponses((prev) => {
@@ -516,8 +393,8 @@ export default function OMRScanner({
           warpedOverlayRef.current,
           warpedCanvasRef.current.width,
           warpedCanvasRef.current.height,
-          bookletRoi,
-          gridRoi,
+          DEFAULT_BOOKLET_ROI,
+          DEFAULT_RESPONSE_GRID_ROI,
           bookletResult,
           manualBookletOverride,
           updated,
@@ -557,8 +434,8 @@ export default function OMRScanner({
         warpedOverlayRef.current,
         warpedCanvasRef.current.width,
         warpedCanvasRef.current.height,
-        bookletRoi,
-        gridRoi,
+        DEFAULT_BOOKLET_ROI,
+        DEFAULT_RESPONSE_GRID_ROI,
         bookletResult,
         manualBookletOverride,
         evaluatedResponses,
@@ -661,7 +538,6 @@ export default function OMRScanner({
       );
       setPresentStudents(nextStudents);
 
-      // Clear selection without auto-filling or suggesting next unmapped student
       setSelectedStudentId('');
       setOmrSerialNo('');
 
@@ -687,7 +563,6 @@ export default function OMRScanner({
     setManualBookletOverride(null);
     setCalculatedResult(null);
     setMapNotice(null);
-    setAutoSnapEnabled(true);
     setDetectedCorners({
       topLeft: { x: w * 0.04, y: h * 0.025 },
       topRight: { x: w * 0.96, y: h * 0.025 },
@@ -702,7 +577,6 @@ export default function OMRScanner({
     setManualBookletOverride(null);
     setCalculatedResult(null);
     setMapNotice(null);
-    setAutoSnapEnabled(true);
     setStatusMessage('Detecting 4 corner boxes, Booklet Set, & Question Responses...');
 
     requestAnimationFrame(() => {
@@ -781,9 +655,6 @@ export default function OMRScanner({
     setManualBookletOverride(null);
     setActiveDragCorner(null);
     setMapNotice(null);
-    setBookletRoi(DEFAULT_BOOKLET_ROI);
-    setGridRoi(DEFAULT_RESPONSE_GRID_ROI);
-    setAutoSnapEnabled(true);
     setStatusMessage('Align all 4 black corner squares or upload an OMR image.');
     if (overlayCanvasRef.current) {
       overlayCanvasRef.current
@@ -863,14 +734,10 @@ export default function OMRScanner({
               keySourceLabel={keySourceLabel}
               keyEntriesCount={Object.keys(activeAnswerKey).length}
               isResultRevealed={isResultRevealed}
-              warpedDragTarget={warpedDragTarget}
               onSelectBookletOverride={(opt) => {
                 setManualBookletOverride(opt);
                 setCalculatedResult(null);
               }}
-              onWarpedOverlayPointerDown={handleWarpedOverlayPointerDown}
-              onWarpedOverlayPointerMove={handleWarpedOverlayPointerMove}
-              onWarpedOverlayPointerUp={handleWarpedOverlayPointerUp}
               onManualResponseChange={handleManualResponseChange}
             />
 
