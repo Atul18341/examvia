@@ -1,3 +1,4 @@
+// lib/syncEngine.ts
 import { db, LocalExam, StudentRecord, type AnswerKeysBySet, type BookletSetCode } from './db';
 
 const BOOKLET_SETS: BookletSetCode[] = ['A', 'B', 'C', 'D'];
@@ -16,18 +17,55 @@ function normalizeAnswerKeysBySet(
   return Object.keys(normalized).length > 0 ? normalized : undefined;
 }
 
-const convertBlobToBase64 = (blob: Blob): Promise<string> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(reader.error);
-    reader.onload = () => resolve(reader.result as string);
-    reader.readAsDataURL(blob);
-  });
-};
+async function compressOmrBlobIfNeeded(
+  blob: Blob,
+  options?: {
+    minBytesToCompress?: number;
+    maxWidth?: number;
+    quality?: number;
+    grayscale?: boolean;
+  }
+): Promise<Blob> {
+  const minBytesToCompress = options?.minBytesToCompress ?? 180 * 1024;
+  if (blob.size <= minBytesToCompress || typeof document === 'undefined') {
+    return blob;
+  }
+
+  const maxWidth = options?.maxWidth ?? 900;
+  const quality = options?.quality ?? 0.62;
+  const grayscale = options?.grayscale ?? true;
+
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const scale = bitmap.width > maxWidth ? maxWidth / bitmap.width : 1;
+    const targetW = Math.max(1, Math.round(bitmap.width * scale));
+    const targetH = Math.max(1, Math.round(bitmap.height * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return blob;
+
+    if (grayscale) {
+      ctx.filter = 'grayscale(100%) contrast(108%)';
+    }
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+
+    const compressed = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+    });
+
+    return compressed && compressed.size < blob.size ? compressed : blob;
+  } finally {
+    bitmap.close();
+  }
+}
 
 let isSyncMutexLocked = false;
 
-const PUSH_BATCH_SIZE = 10;
+const PUSH_BATCH_SIZE = 20;
 const PUSH_TIMEOUT_MS = 45000;
 const PULL_TIMEOUT_MS = 20000;
 
@@ -58,6 +96,80 @@ export class ExamviaSyncEngine {
     if (navigator.onLine) {
       this.syncPendingData();
     }
+  }
+
+  private async uploadOmrBlobToR2(student: StudentRecord): Promise<string | null> {
+    if (!(student.omrBlob instanceof Blob)) {
+      return student.omrImageUrl || null;
+    }
+
+    // Skip re-uploading if omrImageUrl is already a remote R2 URL
+    if (
+      student.omrImageUrl &&
+      !student.omrImageUrl.startsWith('data:') &&
+      !student.omrImageUrl.startsWith('blob:')
+    ) {
+      return student.omrImageUrl;
+    }
+
+    const beforeBytes = student.omrBlob.size;
+    const uploadBlob = await compressOmrBlobIfNeeded(student.omrBlob, {
+      minBytesToCompress: 180 * 1024,
+      maxWidth: 700,
+      quality: 0.48,
+      grayscale: true,
+    });
+    const afterBytes = uploadBlob.size;
+
+    console.log(
+      `[OMR R2 Compress] student=${student.id} | before=${beforeBytes}B (${(beforeBytes / 1024).toFixed(1)}KB) -> after=${afterBytes}B (${(afterBytes / 1024).toFixed(1)}KB)`
+    );
+
+    const contentType = uploadBlob.type || 'image/jpeg';
+
+    const presignRes = await fetch('/api/upload-omr', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        examId: student.examId,
+        studentId: student.id,
+        contentType,
+      }),
+    });
+
+    if (!presignRes.ok) {
+      let msg = 'Failed to request R2 presigned upload URL.';
+      try {
+        const errBody = await presignRes.json();
+        if (errBody.error) msg = errBody.error;
+      } catch {}
+      throw new Error(msg);
+    }
+
+    const { uploadUrl, fileUrl } = await presignRes.json();
+    if (!uploadUrl || !fileUrl) {
+      throw new Error('Invalid response from /api/upload-omr.');
+    }
+
+    const putRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': contentType },
+      body: uploadBlob,
+    });
+
+    if (!putRes.ok) {
+      throw new Error(`R2 direct upload failed with status ${putRes.status}.`);
+    }
+
+    // Persist the remote R2 URL and smaller blob locally so retries don't re-compress or re-upload
+    if (student.id) {
+      await db.studentRecords.update(student.id, {
+        omrImageUrl: fileUrl,
+        ...(uploadBlob.size < student.omrBlob.size ? { omrBlob: uploadBlob } : {}),
+      });
+    }
+
+    return fileUrl;
   }
 
   private async postPushChunk(payload: {
@@ -298,6 +410,7 @@ export class ExamviaSyncEngine {
 
       const totalPendingCount = pendingExams.length + pendingStudents.length;
       let pushedCount = 0;
+      const uploadFailures: string[] = [];
 
       if (totalPendingCount > 0) {
         const sanitizedExams = pendingExams.map((exam) => {
@@ -310,7 +423,6 @@ export class ExamviaSyncEngine {
           };
         });
 
-        // Push exams first
         if (sanitizedExams.length > 0) {
           const examPush = await this.postPushChunk({
             exams: sanitizedExams,
@@ -331,60 +443,91 @@ export class ExamviaSyncEngine {
           pushedCount += examPush.count;
         }
 
-        // Push student records in smaller chunks so base64 OMR images don't exceed timeout
         for (let i = 0; i < pendingStudents.length; i += PUSH_BATCH_SIZE) {
           const batchStudents = pendingStudents.slice(i, i + PUSH_BATCH_SIZE);
           const batchSnapshots = new Map<string, string>(
             batchStudents.map((s) => [s.id!, JSON.stringify({ ...s, omrBlob: undefined })])
           );
 
-          const sanitizedBatch = await Promise.all(
-            batchStudents.map(async (student) => {
-              let omrImageBase64: string | null = null;
-              if (student.omrBlob instanceof Blob) {
-                try {
-                  omrImageBase64 = await convertBlobToBase64(student.omrBlob);
-                } catch (e) {
-                  console.error(`Failed to convert OMR blob for student: ${student.id}`, e);
+          const uploadEligibleIds = new Set<string>();
+
+          const sanitizedBatch = (
+            await Promise.all(
+              batchStudents.map(async (student) => {
+                let resolvedImageUrl: string | null =
+                  student.omrImageUrl && !student.omrImageUrl.startsWith('data:')
+                    ? student.omrImageUrl
+                    : null;
+
+                if (student.omrBlob instanceof Blob) {
+                  try {
+                    resolvedImageUrl = await this.uploadOmrBlobToR2(student);
+                  } catch (e: any) {
+                    console.error(
+                      `Failed to upload OMR blob to R2 for student: ${student.id}`,
+                      e
+                    );
+                    if (student.id) {
+                      uploadFailures.push(student.id);
+                    }
+                    // Skip pushing this record to /api/sync so it stays 'pending' and retries later
+                    return null;
+                  }
+                }
+
+                if (student.id) {
+                  uploadEligibleIds.add(student.id);
+                }
+
+                const { omrBlob, ...serializableStudent } = student;
+                return {
+                  ...serializableStudent,
+                  omrImageUrl: resolvedImageUrl,
+                  clientTimestamp: Date.now(),
+                };
+              })
+            )
+          ).filter((item): item is NonNullable<typeof item> => item !== null);
+
+          if (sanitizedBatch.length > 0) {
+            const chunkRes = await this.postPushChunk({
+              exams: [],
+              studentRecords: sanitizedBatch,
+            });
+
+            if (!chunkRes.success) {
+              return {
+                success: false,
+                counts: { total: pushedCount, pushed: pushedCount, pulled: 0 },
+                error: chunkRes.error,
+              };
+            }
+
+            await db.transaction('rw', [db.studentRecords], async () => {
+              for (const id of uploadEligibleIds) {
+                const snapshot = batchSnapshots.get(id);
+                if (!snapshot) continue;
+                const current = await db.studentRecords.get(id);
+                if (
+                  current &&
+                  JSON.stringify({ ...current, omrBlob: undefined }) === snapshot
+                ) {
+                  await db.studentRecords.update(id, { syncStatus: 'synced' });
                 }
               }
+            });
 
-              const { omrBlob, ...serializableStudent } = student;
-              return {
-                ...serializableStudent,
-                omrImageUrl: omrImageBase64 || student.omrImageUrl || null,
-                clientTimestamp: Date.now(),
-              };
-            })
-          );
-
-          const chunkRes = await this.postPushChunk({
-            exams: [],
-            studentRecords: sanitizedBatch,
-          });
-
-          if (!chunkRes.success) {
-            return {
-              success: false,
-              counts: { total: pushedCount, pushed: pushedCount, pulled: 0 },
-              error: chunkRes.error,
-            };
+            pushedCount += chunkRes.count;
           }
-
-          await db.transaction('rw', [db.studentRecords], async () => {
-            for (const [id, snapshot] of batchSnapshots.entries()) {
-              const current = await db.studentRecords.get(id);
-              if (
-                current &&
-                JSON.stringify({ ...current, omrBlob: undefined }) === snapshot
-              ) {
-                await db.studentRecords.update(id, { syncStatus: 'synced' });
-              }
-            }
-          });
-
-          pushedCount += chunkRes.count;
         }
+      }
+
+      if (uploadFailures.length > 0) {
+        return {
+          success: false,
+          counts: { total: pushedCount, pushed: pushedCount, pulled: 0 },
+          error: `R2 upload failed for ${uploadFailures.length} record(s) (${uploadFailures.join(', ')}). Kept pending for retry.`,
+        };
       }
 
       let pulledCount = 0;
