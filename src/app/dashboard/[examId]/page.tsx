@@ -1,7 +1,7 @@
 // src/app/dashboard/[examId]/page.tsx
 'use client';
 
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import Link from 'next/link';
 import { useParams, useRouter } from 'next/navigation';
 import {
@@ -29,6 +29,8 @@ import {
   RefreshCw,
   Download,
   Upload,
+  Search,
+  ArrowUpDown,
 } from 'lucide-react';
 import { db, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
 import { examviaSyncEngine } from '@/lib/syncEngine';
@@ -40,11 +42,19 @@ interface DashboardStudentRecord extends DbStudentRecord {
   bookletSet?: 'A' | 'B' | 'C' | 'D';
 }
 
+type AttendanceFilter = 'all' | 'present_scanned' | 'present_unscanned' | 'absent';
+type SortByMode = 'roll_asc' | 'marks_desc' | 'marks_asc';
+
 function compareRollNoAsc(a: string, b: string): number {
   return a.trim().localeCompare(b.trim(), undefined, {
     numeric: true,
     sensitivity: 'base',
   });
+}
+
+function escapeCsvCell(value: unknown): string {
+  const str = value === undefined || value === null ? '' : String(value);
+  return `"${str.replace(/"/g, '""')}"`;
 }
 
 function parseCsvLine(line: string): string[] {
@@ -80,6 +90,9 @@ export default function ExamDashboardPage() {
   const [exam, setExam] = useState<LocalExam | null>(null);
   const [students, setStudents] = useState<DashboardStudentRecord[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rosterSearchQuery, setRosterSearchQuery] = useState('');
+  const [attendanceFilter, setAttendanceFilter] = useState<AttendanceFilter>('all');
+  const [sortBy, setSortBy] = useState<SortByMode>('marks_desc');
 
   // Sync States
   const [isSyncing, setIsSyncing] = useState(false);
@@ -169,6 +182,159 @@ export default function ExamDashboardPage() {
     };
   }, [examId, loadExamData]);
 
+  const isOfflineMode = exam?.examMode === 'offline';
+  const isOnlineMode = exam?.examMode === 'online';
+
+  const appearedCount = useMemo(
+    () => students.filter((s) => s.checkedIn).length,
+    [students]
+  );
+  const presentScannedCount = useMemo(
+    () =>
+      students.filter((s) => s.checkedIn && (!isOfflineMode || Boolean(s.omrScanned))).length,
+    [students, isOfflineMode]
+  );
+  const presentUnscannedCount = useMemo(
+    () =>
+      students.filter((s) => s.checkedIn && isOfflineMode && !s.omrScanned).length,
+    [students, isOfflineMode]
+  );
+  const absentCount = useMemo(
+    () => students.filter((s) => !s.checkedIn).length,
+    [students]
+  );
+
+  const filteredStudents = useMemo(() => {
+    const q = rosterSearchQuery.trim().toLowerCase();
+    const matched = students.filter((student) => {
+      if (attendanceFilter === 'present_scanned') {
+        if (!student.checkedIn) return false;
+        if (isOfflineMode && !student.omrScanned) return false;
+      }
+      if (attendanceFilter === 'present_unscanned') {
+        if (!student.checkedIn) return false;
+        if (isOfflineMode && Boolean(student.omrScanned)) return false;
+      }
+      if (attendanceFilter === 'absent' && student.checkedIn) return false;
+
+      if (!q) return true;
+      return (
+        String(student.rollNo || '').toLowerCase().includes(q) ||
+        String(student.name || '').toLowerCase().includes(q)
+      );
+    });
+
+    return [...matched].sort((a, b) => {
+      if (sortBy === 'roll_asc') {
+        return compareRollNoAsc(a.rollNo, b.rollNo);
+      }
+
+      const aHasMarks = typeof a.marksScored === 'number' && !Number.isNaN(a.marksScored);
+      const bHasMarks = typeof b.marksScored === 'number' && !Number.isNaN(b.marksScored);
+
+      if (aHasMarks && !bHasMarks) return -1;
+      if (!aHasMarks && bHasMarks) return 1;
+      if (!aHasMarks && !bHasMarks) return compareRollNoAsc(a.rollNo, b.rollNo);
+
+      const diff =
+        sortBy === 'marks_desc'
+          ? (b.marksScored as number) - (a.marksScored as number)
+          : (a.marksScored as number) - (b.marksScored as number);
+
+      return diff !== 0 ? diff : compareRollNoAsc(a.rollNo, b.rollNo);
+    });
+  }, [students, rosterSearchQuery, attendanceFilter, isOfflineMode, sortBy]);
+
+  // Download currently filtered & sorted candidate list as CSV
+  const handleDownloadFilteredList = () => {
+    if (filteredStudents.length === 0) return;
+
+    const headers = isOfflineMode
+      ? [
+          'Rank / Order',
+          'Roll No',
+          'Candidate Name',
+          'Attendance',
+          'Booklet Set',
+          'OMR Scan Status',
+          'Marks Scored',
+          'Max Marks',
+          'Result Status',
+        ]
+      : [
+          'Rank / Order',
+          'Roll No',
+          'Candidate Name',
+          'Status',
+          'Check-In Time',
+          'Submitted At',
+          'Marks Scored',
+          'Max Marks',
+          'Result Status',
+        ];
+
+    const rows = filteredStudents.map((student, idx) => {
+      const resultStatus =
+        student.passed === undefined ? 'Pending' : student.passed ? 'Passed' : 'Failed';
+      const marksVal = student.marksScored !== undefined ? student.marksScored : '';
+      const maxMarksVal = student.maxMarks !== undefined ? student.maxMarks : '';
+
+      if (isOfflineMode) {
+        return [
+          escapeCsvCell(idx + 1),
+          escapeCsvCell(student.rollNo),
+          escapeCsvCell(student.name),
+          escapeCsvCell(student.checkedIn ? 'Present' : 'Absent'),
+          escapeCsvCell(student.bookletSet ? `Set ${student.bookletSet}` : ''),
+          escapeCsvCell(student.omrScanned ? 'Scanned' : 'Pending'),
+          escapeCsvCell(marksVal),
+          escapeCsvCell(maxMarksVal),
+          escapeCsvCell(resultStatus),
+        ].join(',');
+      }
+
+      return [
+        escapeCsvCell(idx + 1),
+        escapeCsvCell(student.rollNo),
+        escapeCsvCell(student.name),
+        escapeCsvCell(student.checkedIn ? 'Active' : 'Inactive'),
+        escapeCsvCell(student.checkInTime || ''),
+        escapeCsvCell(student.submittedAt || ''),
+        escapeCsvCell(marksVal),
+        escapeCsvCell(maxMarksVal),
+        escapeCsvCell(resultStatus),
+      ].join(',');
+    });
+
+    const safeExamId = (examId || 'exam').replace(/[^a-zA-Z0-9_-]/g, '_');
+    const filterTag =
+      attendanceFilter === 'all'
+        ? 'all'
+        : attendanceFilter === 'present_scanned'
+        ? 'present_scanned'
+        : attendanceFilter === 'present_unscanned'
+        ? 'present_unscanned'
+        : 'absent';
+    const sortTag =
+      sortBy === 'marks_desc'
+        ? 'marks_high_to_low'
+        : sortBy === 'marks_asc'
+        ? 'marks_low_to_high'
+        : 'roll_asc';
+    const searchTag = rosterSearchQuery.trim() ? '_searched' : '';
+
+    const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Examvia_${safeExamId}_${filterTag}_${sortTag}${searchTag}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   const pendingCount =
     (exam && exam.syncStatus !== 'synced' ? 1 : 0) +
     students.filter((s) => s.syncStatus !== 'synced').length;
@@ -253,10 +419,6 @@ export default function ExamDashboardPage() {
     }
   };
 
-  const isOfflineMode = exam?.examMode === 'offline';
-  const isOnlineMode = exam?.examMode === 'online';
-
-  // Download Attendance CSV Template (sorted by Roll No ascending)
   const handleDownloadAttendanceTemplate = () => {
     const headers = isOnlineMode
       ? ['Roll No', 'Candidate Name', 'Checked In (Yes/No)', 'Check-In Time', 'Submitted At']
@@ -301,7 +463,6 @@ export default function ExamDashboardPage() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // Upload Attendance CSV
   const handleUploadAttendanceCsv = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !examId) return;
@@ -441,7 +602,6 @@ export default function ExamDashboardPage() {
     );
   }
 
-  const appearedCount = students.filter((s) => s.checkedIn).length;
   const turnoutPct = students.length > 0 ? Math.round((appearedCount / students.length) * 100) : 0;
   const evaluatedStudents = students.filter((s) => s.passed !== undefined);
   const passedStudents = evaluatedStudents.filter((s) => s.passed).length;
@@ -449,6 +609,8 @@ export default function ExamDashboardPage() {
     evaluatedStudents.length > 0
       ? `${((passedStudents / evaluatedStudents.length) * 100).toFixed(1)}%`
       : '—';
+
+  const isFiltered = Boolean(rosterSearchQuery.trim()) || attendanceFilter !== 'all';
 
   const getSyncButtonStyle = () => {
     if (isSyncing) return 'bg-blue-50 text-blue-600 border-blue-200 cursor-not-allowed';
@@ -641,40 +803,161 @@ export default function ExamDashboardPage() {
 
       {/* Student Roster & Evaluation Matrix */}
       <div className="bg-white/90 backdrop-blur-md rounded-3xl shadow-xl shadow-slate-200/40 border border-slate-200/80 overflow-hidden">
-        <div className="p-4 sm:p-6 md:p-8 border-b border-slate-100 flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
-          <div>
-            <h2 className="text-lg sm:text-xl font-black text-slate-900">
-              Candidate Roster & Evaluation Matrix
-            </h2>
-            <p className="text-xs font-medium text-slate-500 mt-1">
-              Manage attendance, OMR scanning results, and evaluation status for {exam.examTitle} (sorted by Roll No ascending).
-            </p>
+        <div className="p-4 sm:p-6 md:p-8 border-b border-slate-100 space-y-4">
+          <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+            <div>
+              <h2 className="text-lg sm:text-xl font-black text-slate-900">
+                Candidate Roster & Evaluation Matrix
+              </h2>
+              <p className="text-xs font-medium text-slate-500 mt-1">
+                Manage attendance, OMR scanning results, and evaluation status for {exam.examTitle}.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleDownloadFilteredList}
+                disabled={filteredStudents.length === 0}
+                className="flex items-center gap-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-200 disabled:text-slate-400 text-white px-3.5 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer disabled:cursor-not-allowed"
+              >
+                <Download size={13} />
+                <span>Download List ({filteredStudents.length})</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownloadAttendanceTemplate}
+                className="flex items-center gap-1.5 bg-slate-50 hover:bg-slate-100 text-slate-800 px-3.5 py-2 rounded-xl border border-slate-200/80 text-[11px] font-black uppercase tracking-wider cursor-pointer"
+              >
+                <Download size={13} className="text-indigo-600" />
+                <span>Attendance Template</span>
+              </button>
+
+              <label className="flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3.5 py-2 rounded-xl border border-indigo-200/80 text-[11px] font-black uppercase tracking-wider cursor-pointer">
+                <Upload size={13} />
+                <span>Upload Attendance CSV</span>
+                <input
+                  ref={csvFileInputRef}
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={handleUploadAttendanceCsv}
+                  className="hidden"
+                />
+              </label>
+
+              <div className="flex items-center gap-2 bg-slate-100 px-3 py-2 rounded-xl border border-slate-200/80 text-[11px] font-mono font-bold text-slate-700">
+                <FileText size={13} className="text-indigo-600" />{' '}
+                {isFiltered
+                  ? `${filteredStudents.length} / ${students.length} Roster`
+                  : `${students.length} Roster`}
+              </div>
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={handleDownloadAttendanceTemplate}
-              className="flex items-center gap-1.5 bg-slate-50 hover:bg-slate-100 text-slate-800 px-3.5 py-2 rounded-xl border border-slate-200/80 text-[11px] font-black uppercase tracking-wider cursor-pointer"
+          {/* Search Student by Name or Roll No + Attendance Filters + Sort Selector */}
+          <div className="flex flex-col xl:flex-row items-stretch xl:items-center justify-between gap-3">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 flex-1">
+              <div className="relative w-full sm:max-w-md">
+                <Search
+                  size={15}
+                  className="absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none"
+                />
+                <input
+                  type="text"
+                  value={rosterSearchQuery}
+                  onChange={(e) => setRosterSearchQuery(e.target.value)}
+                  placeholder="Search student by name or roll no..."
+                  aria-label="Search student by name or roll no"
+                  className="w-full pl-9 pr-9 py-2.5 bg-slate-50 focus:bg-white text-slate-900 placeholder:text-slate-400 border border-slate-200 focus:border-indigo-400 rounded-2xl text-xs font-bold outline-none transition-colors"
+                />
+                {rosterSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setRosterSearchQuery('')}
+                    title="Clear search"
+                    aria-label="Clear search"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 rounded-lg cursor-pointer"
+                  >
+                    <X size={14} />
+                  </button>
+                )}
+              </div>
+
+              <div className="inline-flex items-center gap-2 bg-slate-50 border border-slate-200 rounded-2xl px-3 py-2 self-start sm:self-auto">
+                <ArrowUpDown size={14} className="text-indigo-600 shrink-0" />
+                <label
+                  htmlFor="roster-sort-select"
+                  className="text-[10px] font-black uppercase tracking-wider text-slate-500 whitespace-nowrap"
+                >
+                  Sort:
+                </label>
+                <select
+                  id="roster-sort-select"
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortByMode)}
+                  className="bg-transparent text-xs font-bold text-slate-900 outline-none cursor-pointer"
+                >
+                  <option value="marks_desc">Marks Scored (High → Low)</option>
+                  <option value="marks_asc">Marks Scored (Low → High)</option>
+                  <option value="roll_asc">Roll No (Ascending)</option>
+                </select>
+              </div>
+            </div>
+
+            <div
+              role="group"
+              aria-label="Filter attendance and OMR scan status"
+              className="flex flex-wrap items-center gap-1.5 bg-slate-100/90 p-1 rounded-2xl border border-slate-200/80 self-start xl:self-auto"
             >
-              <Download size={13} className="text-indigo-600" />
-              <span>Attendance Template</span>
-            </button>
-
-            <label className="flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 px-3.5 py-2 rounded-xl border border-indigo-200/80 text-[11px] font-black uppercase tracking-wider cursor-pointer">
-              <Upload size={13} />
-              <span>Upload Attendance CSV</span>
-              <input
-                ref={csvFileInputRef}
-                type="file"
-                accept=".csv,text/csv"
-                onChange={handleUploadAttendanceCsv}
-                className="hidden"
-              />
-            </label>
-
-            <div className="flex items-center gap-2 bg-slate-100 px-3 py-2 rounded-xl border border-slate-200/80 text-[11px] font-mono font-bold text-slate-700">
-              <FileText size={13} className="text-indigo-600" /> {students.length} Roster
+              <button
+                type="button"
+                onClick={() => setAttendanceFilter('all')}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                  attendanceFilter === 'all'
+                    ? 'bg-slate-900 text-white shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                All ({students.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setAttendanceFilter('present_scanned')}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                  attendanceFilter === 'present_scanned'
+                    ? 'bg-emerald-600 text-white shadow-2xs'
+                    : 'text-emerald-700 hover:bg-emerald-50'
+                }`}
+              >
+                {isOfflineMode
+                  ? `Present Scanned (${presentScannedCount})`
+                  : `Active (${presentScannedCount})`}
+              </button>
+              {isOfflineMode && (
+                <button
+                  type="button"
+                  onClick={() => setAttendanceFilter('present_unscanned')}
+                  className={`px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                    attendanceFilter === 'present_unscanned'
+                      ? 'bg-amber-600 text-white shadow-2xs'
+                      : 'text-amber-700 hover:bg-amber-50'
+                  }`}
+                >
+                  Present Unscanned ({presentUnscannedCount})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setAttendanceFilter('absent')}
+                className={`px-3 py-1.5 rounded-xl text-[11px] font-black uppercase tracking-wider transition-colors cursor-pointer ${
+                  attendanceFilter === 'absent'
+                    ? 'bg-rose-600 text-white shadow-2xs'
+                    : 'text-rose-700 hover:bg-rose-50'
+                }`}
+              >
+                {isOfflineMode ? `Absent (${absentCount})` : `Inactive (${absentCount})`}
+              </button>
             </div>
           </div>
         </div>
@@ -702,12 +985,39 @@ export default function ExamDashboardPage() {
           <div className="p-12 text-center text-slate-500 text-xs font-bold">
             No student records found for this exam. Upload an Attendance CSV to populate the roster.
           </div>
+        ) : filteredStudents.length === 0 ? (
+          <div className="p-12 text-center text-slate-500 text-xs font-bold space-y-2">
+            <p>
+              No{' '}
+              {attendanceFilter === 'present_scanned'
+                ? 'present scanned '
+                : attendanceFilter === 'present_unscanned'
+                ? 'present unscanned '
+                : attendanceFilter === 'absent'
+                ? 'absent '
+                : ''}
+              student found
+              {rosterSearchQuery.trim() ? ` matching “${rosterSearchQuery.trim()}”` : ''}.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setRosterSearchQuery('');
+                setAttendanceFilter('all');
+              }}
+              className="inline-flex items-center gap-1 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-black uppercase tracking-wider cursor-pointer"
+            >
+              Reset Filters
+            </button>
+          </div>
         ) : (
           <div className="overflow-x-auto w-full">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="bg-slate-50/80 text-slate-400 uppercase font-black tracking-wider border-b border-slate-200 text-[10px]">
-                  <th className="p-4 sm:p-5">Roll No ↑</th>
+                  <th className="p-4 sm:p-5">
+                    {sortBy === 'roll_asc' ? 'Roll No ↑' : 'Roll No'}
+                  </th>
                   <th className="p-4 sm:p-5">Candidate Name</th>
                   <th className="p-4 sm:p-5">
                     {isOfflineMode ? 'Attendance' : 'Checked In & Time'}
@@ -715,13 +1025,19 @@ export default function ExamDashboardPage() {
                   <th className="p-4 sm:p-5">
                     {isOfflineMode ? 'Booklet / Scan' : 'Submitted At'}
                   </th>
-                  <th className="p-4 sm:p-5">Marks Scored</th>
+                  <th className="p-4 sm:p-5">
+                    {sortBy === 'marks_desc'
+                      ? 'Marks Scored ↓'
+                      : sortBy === 'marks_asc'
+                      ? 'Marks Scored ↑'
+                      : 'Marks Scored'}
+                  </th>
                   <th className="p-4 sm:p-5">Status</th>
                   <th className="p-4 sm:p-5 text-right">OMR Preview</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-700 font-medium">
-                {students.map((student) => (
+                {filteredStudents.map((student) => (
                   <tr key={student.id} className="hover:bg-slate-50/80 transition-colors">
                     <td className="p-4 sm:p-5 font-mono font-black text-slate-900">
                       {student.rollNo}
