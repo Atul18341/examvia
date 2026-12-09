@@ -42,6 +42,15 @@ interface DashboardStudentRecord extends DbStudentRecord {
   bookletSet?: 'A' | 'B' | 'C' | 'D';
 }
 
+interface EditingStudentDraft {
+  id: string;
+  rollNo: string;
+  name: string;
+  checkedIn: boolean;
+  bookletSet: '' | 'A' | 'B' | 'C' | 'D';
+  marksScoredInput: string;
+}
+
 type AttendanceFilter = 'all' | 'present_scanned' | 'present_unscanned' | 'absent';
 type SortByMode = 'roll_asc' | 'marks_desc' | 'marks_asc';
 
@@ -104,6 +113,8 @@ export default function ExamDashboardPage() {
   const [isViewOmrOpen, setIsViewOmrOpen] = useState(false);
   const [selectedStudentOmr, setSelectedStudentOmr] =
     useState<DashboardStudentRecord | null>(null);
+  const [editingStudent, setEditingStudent] = useState<EditingStudentDraft | null>(null);
+  const [deletingStudentId, setDeletingStudentId] = useState<string | null>(null);
 
   // CSV Upload Feedback
   const csvFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -244,6 +255,135 @@ export default function ExamDashboardPage() {
       return diff !== 0 ? diff : compareRollNoAsc(a.rollNo, b.rollNo);
     });
   }, [students, rosterSearchQuery, attendanceFilter, isOfflineMode, sortBy]);
+
+  const openEditStudentModal = (student: DashboardStudentRecord) => {
+    setEditingStudent({
+      id: student.id,
+      rollNo: student.rollNo,
+      name: student.name,
+      checkedIn: Boolean(student.checkedIn),
+      bookletSet: student.bookletSet || '',
+      marksScoredInput:
+        student.marksScored !== undefined && student.marksScored !== null
+          ? String(student.marksScored)
+          : '',
+    });
+  };
+
+  const handleSaveEditedStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingStudent) return;
+
+    const existing = students.find((s) => s.id === editingStudent.id);
+    if (!existing) return;
+
+    const cleanRollNo = editingStudent.rollNo.trim();
+    const cleanName = editingStudent.name.trim();
+    if (!cleanRollNo || !cleanName) {
+      setAttendanceNotice({
+        type: 'error',
+        message: 'Roll No and Candidate Name are required.',
+      });
+      return;
+    }
+
+    const trimmedMarks = editingStudent.marksScoredInput.trim();
+    let nextMarksScored: number | undefined = undefined;
+    if (trimmedMarks !== '') {
+      const parsedMarks = Number(trimmedMarks);
+      if (Number.isNaN(parsedMarks)) {
+        setAttendanceNotice({
+          type: 'error',
+          message: 'Marks Scored must be a valid number.',
+        });
+        return;
+      }
+      nextMarksScored = parsedMarks;
+    }
+
+    const computedMaxMarks =
+      existing.maxMarks ??
+      (exam ? exam.totalQuestions * (exam.marksPerCorrect ?? 1) : undefined);
+
+    const nextPassed =
+      nextMarksScored !== undefined
+        ? exam && typeof exam.passingMarks === 'number'
+          ? nextMarksScored >= exam.passingMarks
+          : existing.passed
+        : undefined;
+
+    const updatedRecord: DashboardStudentRecord = {
+      ...existing,
+      rollNo: cleanRollNo,
+      name: cleanName,
+      checkedIn: editingStudent.checkedIn,
+      attendance: editingStudent.checkedIn ? 'present' : 'absent',
+      bookletSet: editingStudent.bookletSet || undefined,
+      marksScored: nextMarksScored,
+      maxMarks: nextMarksScored !== undefined ? computedMaxMarks : existing.maxMarks,
+      passed: nextPassed,
+      syncStatus: 'pending',
+    };
+
+    try {
+      await db.studentRecords.put(updatedRecord as DbStudentRecord);
+      await loadExamData();
+      if (selectedStudentOmr?.id === updatedRecord.id) {
+        setSelectedStudentOmr(updatedRecord);
+      }
+      setEditingStudent(null);
+      setAttendanceNotice({
+        type: 'success',
+        message: `Updated record for Roll ${updatedRecord.rollNo} (${updatedRecord.name}).`,
+      });
+
+      if (navigator.onLine) {
+        handleScopedSync();
+      }
+    } catch (err) {
+      console.error('Failed to update student record:', err);
+      setAttendanceNotice({
+        type: 'error',
+        message: 'Failed to save student record changes.',
+      });
+    }
+  };
+
+  const handleDeleteStudentRecord = async (student: DashboardStudentRecord) => {
+    if (!student.id) return;
+    if (
+      !confirm(
+        `Delete record for Roll ${student.rollNo} (${student.name})? This cannot be undone.`
+      )
+    ) {
+      return;
+    }
+
+    setDeletingStudentId(student.id);
+    try {
+      await db.studentRecords.delete(student.id);
+      if (selectedStudentOmr?.id === student.id) {
+        setIsViewOmrOpen(false);
+        setSelectedStudentOmr(null);
+      }
+      if (editingStudent?.id === student.id) {
+        setEditingStudent(null);
+      }
+      await loadExamData();
+      setAttendanceNotice({
+        type: 'success',
+        message: `Deleted Roll ${student.rollNo} (${student.name}) from local roster.`,
+      });
+    } catch (err) {
+      console.error('Failed to delete student record:', err);
+      setAttendanceNotice({
+        type: 'error',
+        message: 'Failed to delete student record.',
+      });
+    } finally {
+      setDeletingStudentId(null);
+    }
+  };
 
   // Download currently filtered & sorted candidate list as CSV
   const handleDownloadFilteredList = () => {
@@ -1033,7 +1173,7 @@ export default function ExamDashboardPage() {
                       : 'Marks Scored'}
                   </th>
                   <th className="p-4 sm:p-5">Status</th>
-                  <th className="p-4 sm:p-5 text-right">OMR Preview</th>
+                  <th className="p-4 sm:p-5 text-right">OMR & Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-700 font-medium">
@@ -1098,19 +1238,45 @@ export default function ExamDashboardPage() {
                       )}
                     </td>
                     <td className="p-4 sm:p-5 text-right">
-                      {student.omrImageUrl ? (
+                      <div className="inline-flex items-center justify-end gap-1.5">
+                        {student.omrImageUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedStudentOmr(student);
+                              setIsViewOmrOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3 py-1.5 rounded-xl font-black text-[11px] cursor-pointer"
+                          >
+                            <Eye size={13} /> View OMR
+                          </button>
+                        ) : (
+                          <span className="text-slate-400 italic text-[11px] px-2">
+                            No OMR
+                          </span>
+                        )}
+
                         <button
-                          onClick={() => {
-                            setSelectedStudentOmr(student);
-                            setIsViewOmrOpen(true);
-                          }}
-                          className="inline-flex items-center gap-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3.5 py-2 rounded-xl font-black text-xs cursor-pointer"
+                          type="button"
+                          onClick={() => openEditStudentModal(student)}
+                          title={`Edit ${student.name}`}
+                          aria-label={`Edit ${student.name}`}
+                          className="inline-flex items-center justify-center p-2 bg-slate-100 hover:bg-indigo-100 text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-200 rounded-xl transition-colors cursor-pointer"
                         >
-                          <Eye size={14} /> View OMR
+                          <Edit3 size={13} />
                         </button>
-                      ) : (
-                        <span className="text-slate-400 italic text-xs">Not Available</span>
-                      )}
+
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteStudentRecord(student)}
+                          disabled={deletingStudentId === student.id}
+                          title={`Delete ${student.name}`}
+                          aria-label={`Delete ${student.name}`}
+                          className="inline-flex items-center justify-center p-2 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 border border-rose-200 rounded-xl transition-colors cursor-pointer disabled:cursor-not-allowed"
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -1119,6 +1285,137 @@ export default function ExamDashboardPage() {
           </div>
         )}
       </div>
+
+      {/* Edit Student Record Modal */}
+      {editingStudent && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
+            <div className="flex justify-between items-center p-5 border-b border-slate-100 bg-slate-50">
+              <h3 className="font-black text-slate-900 text-base">Edit Candidate Record</h3>
+              <button
+                type="button"
+                onClick={() => setEditingStudent(null)}
+                className="p-2 text-slate-400 hover:text-slate-700 bg-white border border-slate-200 rounded-2xl cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveEditedStudent} className="p-6 space-y-4 text-xs">
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="block font-black text-slate-700 uppercase mb-1.5">
+                    Roll No
+                  </label>
+                  <input
+                    type="text"
+                    value={editingStudent.rollNo}
+                    onChange={(e) =>
+                      setEditingStudent({ ...editingStudent, rollNo: e.target.value })
+                    }
+                    required
+                    className="w-full px-4 py-3 bg-slate-50 border border-slate-300/80 rounded-2xl font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-black text-slate-700 uppercase mb-1.5">
+                    Marks Scored
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editingStudent.marksScoredInput}
+                    onChange={(e) =>
+                      setEditingStudent({
+                        ...editingStudent,
+                        marksScoredInput: e.target.value,
+                      })
+                    }
+                    placeholder="Optional"
+                    className="w-full px-4 py-3 bg-slate-50 border border-slate-300/80 rounded-2xl font-mono font-bold"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-black text-slate-700 uppercase mb-1.5">
+                  Candidate Name
+                </label>
+                <input
+                  type="text"
+                  value={editingStudent.name}
+                  onChange={(e) =>
+                    setEditingStudent({ ...editingStudent, name: e.target.value })
+                  }
+                  required
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-300/80 rounded-2xl font-bold"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-4 items-center">
+                <div>
+                  <label className="block font-black text-slate-700 uppercase mb-1.5">
+                    {isOfflineMode ? 'Attendance' : 'Status'}
+                  </label>
+                  <select
+                    value={editingStudent.checkedIn ? 'present' : 'absent'}
+                    onChange={(e) =>
+                      setEditingStudent({
+                        ...editingStudent,
+                        checkedIn: e.target.value === 'present',
+                      })
+                    }
+                    className="w-full px-4 py-3 bg-slate-50 border border-slate-300/80 rounded-2xl font-bold"
+                  >
+                    <option value="present">{isOfflineMode ? 'Present' : 'Active'}</option>
+                    <option value="absent">{isOfflineMode ? 'Absent' : 'Inactive'}</option>
+                  </select>
+                </div>
+
+                {isOfflineMode && (
+                  <div>
+                    <label className="block font-black text-slate-700 uppercase mb-1.5">
+                      Booklet Set
+                    </label>
+                    <select
+                      value={editingStudent.bookletSet}
+                      onChange={(e) =>
+                        setEditingStudent({
+                          ...editingStudent,
+                          bookletSet: e.target.value as '' | 'A' | 'B' | 'C' | 'D',
+                        })
+                      }
+                      className="w-full px-4 py-3 bg-slate-50 border border-slate-300/80 rounded-2xl font-bold"
+                    >
+                      <option value="">None</option>
+                      <option value="A">Set A</option>
+                      <option value="B">Set B</option>
+                      <option value="C">Set C</option>
+                      <option value="D">Set D</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-4 flex justify-end gap-3 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => setEditingStudent(null)}
+                  className="px-5 py-3 bg-slate-100 text-slate-700 font-bold uppercase rounded-2xl cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="flex items-center gap-2 px-6 py-3 bg-indigo-600 text-white font-black uppercase rounded-2xl cursor-pointer"
+                >
+                  <Save size={15} /> Save Record
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
 
       {/* View OMR Modal — Full Sheet View + Download */}
       {isViewOmrOpen && selectedStudentOmr && (
