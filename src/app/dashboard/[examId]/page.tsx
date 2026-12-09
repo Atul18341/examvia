@@ -302,8 +302,7 @@ export default function ExamDashboardPage() {
     }
 
     const computedMaxMarks =
-      existing.maxMarks ??
-      (exam ? exam.totalQuestions * (exam.marksPerCorrect ?? 1) : undefined);
+      existing.maxMarks ;
 
     const nextPassed =
       nextMarksScored !== undefined
