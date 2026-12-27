@@ -1,7 +1,7 @@
 // app/exams/create-paper/[id]/page.tsx
 'use client';
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import { db, LocalExam } from '@/lib/db';
 import {
@@ -17,16 +17,25 @@ import {
   Upload,
   KeyRound,
   FileSpreadsheet,
+  RefreshCw,
+  CheckCircle2,
+  AlertCircle,
 } from 'lucide-react';
 import { Document, Page, Text, View, StyleSheet, pdf, PDFViewer, Font, Image } from '@react-pdf/renderer';
 import mammoth from 'mammoth';
 import QRCode from 'qrcode';
+import {
+  buildMultiSetExamData,
+  type BookletSetKey,
+  type OptionLetter,
+  type QuestionItem as ShuffleQuestionItem,
+} from '@/utils/examShuffle';
 
-type SetKey = 'SET_A' | 'SET_B' | 'SET_C' | 'SET_D';
-type SetLetter = 'A' | 'B' | 'C' | 'D';
+type SetKey = BookletSetKey;
+type SetLetter = OptionLetter;
 const SET_KEYS: SetKey[] = ['SET_A', 'SET_B', 'SET_C', 'SET_D'];
 
-interface QuestionItem {
+interface QuestionItem extends ShuffleQuestionItem {
   id: number;
   questionText: string;
   options: { A: string; B: string; C: string; D: string };
@@ -524,6 +533,334 @@ const ExamPaperPDF = ({
   );
 };
 
+interface TopicGeneratorPanelProps {
+  exam: LocalExam;
+  multiSetEnabled: boolean;
+  shuffleOptions: boolean;
+  onApplyGeneratedSets: (
+    sets: Record<SetKey, QuestionItem[]>,
+    answerKeys: Record<SetKey, Record<number, OptionLetter>>,
+    noticeMessage: string
+  ) => Promise<void>;
+}
+
+function TopicGeneratorPanel({
+  exam,
+  multiSetEnabled,
+  shuffleOptions,
+  onApplyGeneratedSets,
+}: TopicGeneratorPanelProps) {
+  const [topic, setTopic] = useState('');
+  const [level, setLevel] = useState('Class 10 / Competitive');
+  const [language, setLanguage] = useState<'en' | 'hi' | 'bilingual'>('bilingual');
+  const [count, setCount] = useState<number>(exam.totalQuestions || 20);
+  const [difficulty, setDifficulty] = useState<'easy' | 'medium' | 'hard' | 'mixed'>('mixed');
+
+  const [generating, setGenerating] = useState(false);
+  const [applying, setApplying] = useState(false);
+  const [draftQuestions, setDraftQuestions] = useState<QuestionItem[]>([]);
+  const [activeModel, setActiveModel] = useState<string>('');
+  const [feedback, setFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(
+    null
+  );
+
+  const handleGenerate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!topic.trim()) return;
+
+    setGenerating(true);
+    setFeedback(null);
+
+    try {
+      const res = await fetch('/api/exams/generate-questions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topic: topic.trim(),
+          level: level.trim(),
+          language,
+          count,
+          difficulty,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'Failed to generate topic MCQs.');
+      }
+
+      const normalized: QuestionItem[] = Array.isArray(data.questions)
+        ? data.questions.map((q: any, idx: number) => {
+            const text = String(q?.questionText ?? q?.question ?? '').trim();
+            const ans: SetLetter = ['A', 'B', 'C', 'D'].includes(q?.correctAnswer)
+              ? q.correctAnswer
+              : 'A';
+            return {
+              id: idx + 1,
+              questionNumber: idx + 1,
+              questionText: text,
+              question: text,
+              options: {
+                A: String(q?.options?.A ?? '').trim(),
+                B: String(q?.options?.B ?? '').trim(),
+                C: String(q?.options?.C ?? '').trim(),
+                D: String(q?.options?.D ?? '').trim(),
+              },
+              correctAnswer: ans,
+              explanation: String(q?.explanation ?? '').trim(),
+            };
+          })
+        : [];
+
+      setDraftQuestions(normalized);
+      setActiveModel(String(data?.model || ''));
+      setFeedback({
+        type: 'success',
+        text: `Generated ${normalized.length} MCQs. Verify keys below, then apply to ${
+          multiSetEnabled ? 'Sets A–D' : 'Set A'
+        }.`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Error generating MCQs.' });
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleSetDraftAnswer = (qId: number, ans: SetLetter) => {
+    setDraftQuestions((prev) =>
+      prev.map((q) => (q.id === qId ? { ...q, correctAnswer: ans } : q))
+    );
+  };
+
+  const handleApplyToExam = async () => {
+    if (draftQuestions.length === 0) return;
+    setApplying(true);
+    setFeedback(null);
+
+    try {
+      const payload = buildMultiSetExamData(draftQuestions, {
+        examId: exam.id,
+        subjects: exam.subjects,
+        shuffleOptions: multiSetEnabled ? shuffleOptions : false,
+        deterministic: true,
+        avoidSetCollisions: true,
+      });
+
+      const setsToSave: Record<SetKey, QuestionItem[]> = multiSetEnabled
+        ? (payload.allSetsQuestions as Record<SetKey, QuestionItem[]>)
+        : {
+            SET_A: payload.allSetsQuestions.SET_A as QuestionItem[],
+            SET_B: payload.allSetsQuestions.SET_A as QuestionItem[],
+            SET_C: payload.allSetsQuestions.SET_A as QuestionItem[],
+            SET_D: payload.allSetsQuestions.SET_A as QuestionItem[],
+          };
+
+      await onApplyGeneratedSets(
+        setsToSave,
+        payload.answerKeys,
+        `Applied ${draftQuestions.length} AI-generated MCQs${
+          multiSetEnabled ? ' with Set A–D shuffle & answer keys' : ' to Set A'
+        }.`
+      );
+
+      setFeedback({
+        type: 'success',
+        text: `Saved ${draftQuestions.length} MCQs & answer keys to local database.`,
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'Failed to apply generated MCQs.' });
+    } finally {
+      setApplying(false);
+    }
+  };
+
+  return (
+    <div className="bg-white/95 backdrop-blur-md p-5 sm:p-6 rounded-3xl shadow-xl shadow-slate-200/40 border border-slate-200/80 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-black uppercase tracking-wider text-slate-900 flex items-center gap-2">
+            <Sparkles size={16} className="text-indigo-600" />
+            AI Topic Question &amp; Answer Generator
+          </h2>
+          <p className="text-xs text-slate-500 mt-0.5">
+            Fast test creation for coaching owners — generate MCQs, verify keys, and build Set A–D
+            OMR answer keys.
+          </p>
+        </div>
+        {activeModel && (
+          <span className="font-mono text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200 px-2.5 py-1 rounded-xl">
+            {activeModel}
+          </span>
+        )}
+      </div>
+
+      <form onSubmit={handleGenerate} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+        <div className="sm:col-span-2 lg:col-span-2">
+          <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+            Topic / Chapter
+          </label>
+          <input
+            type="text"
+            value={topic}
+            onChange={(e) => setTopic(e.target.value)}
+            placeholder="e.g. Mensuration, Indian Polity, Optics"
+            required
+            className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-600"
+          />
+        </div>
+
+        <div>
+          <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+            Level
+          </label>
+          <input
+            type="text"
+            value={level}
+            onChange={(e) => setLevel(e.target.value)}
+            className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-600"
+          />
+        </div>
+
+        <div>
+          <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+            Language
+          </label>
+          <select
+            value={language}
+            onChange={(e) => setLanguage(e.target.value as 'en' | 'hi' | 'bilingual')}
+            className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 cursor-pointer"
+          >
+            <option value="bilingual">Bilingual (EN + HI)</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi (हिन्दी)</option>
+          </select>
+        </div>
+
+        <div>
+          <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500 mb-1">
+            Count / Diff
+          </label>
+          <div className="flex gap-1.5">
+            <input
+              type="number"
+              min={5}
+              max={100}
+              value={count}
+              onChange={(e) => setCount(Number(e.target.value))}
+              className="w-16 px-2 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-mono font-bold text-slate-900"
+            />
+            <select
+              value={difficulty}
+              onChange={(e) =>
+                setDifficulty(e.target.value as 'easy' | 'medium' | 'hard' | 'mixed')
+              }
+              className="flex-1 px-2 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-900 cursor-pointer"
+            >
+              <option value="mixed">Mixed</option>
+              <option value="easy">Easy</option>
+              <option value="medium">Med</option>
+              <option value="hard">Hard</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="flex items-end">
+          <button
+            type="submit"
+            disabled={generating}
+            className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white rounded-xl text-xs font-black uppercase tracking-wider cursor-pointer"
+          >
+            {generating ? (
+              <>
+                <RefreshCw size={14} className="animate-spin" /> Generating
+              </>
+            ) : (
+              <>
+                <Sparkles size={14} /> Generate
+              </>
+            )}
+          </button>
+        </div>
+      </form>
+
+      {feedback && (
+        <div
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold border ${
+            feedback.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : 'bg-rose-50 text-rose-800 border-rose-200'
+          }`}
+        >
+          {feedback.type === 'success' ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}
+          <span>{feedback.text}</span>
+        </div>
+      )}
+
+      {draftQuestions.length > 0 && (
+        <div className="space-y-3 pt-2 border-t border-slate-100">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[11px] font-black uppercase tracking-wider text-slate-700">
+              Review Draft ({draftQuestions.length} MCQs) — click an option to change key
+            </span>
+            <button
+              type="button"
+              onClick={handleApplyToExam}
+              disabled={applying}
+              className="inline-flex items-center gap-1.5 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-xl text-xs font-black uppercase tracking-wider cursor-pointer"
+            >
+              <Save size={14} />
+              {applying
+                ? 'Applying...'
+                : multiSetEnabled
+                ? 'Apply & Build Sets A–D'
+                : 'Apply to Set A'}
+            </button>
+          </div>
+
+          <div className="max-h-72 overflow-y-auto space-y-2.5 pr-1">
+            {draftQuestions.map((q) => (
+              <div
+                key={q.id}
+                className="p-3.5 rounded-2xl border border-slate-200 bg-slate-50/80 space-y-2 text-xs"
+              >
+                <p className="font-bold text-slate-900">
+                  Q{q.id}. {q.questionText}
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                  {(['A', 'B', 'C', 'D'] as const).map((opt) => {
+                    const selected = q.correctAnswer === opt;
+                    return (
+                      <button
+                        key={opt}
+                        type="button"
+                        onClick={() => handleSetDraftAnswer(q.id, opt)}
+                        className={`text-left px-3 py-1.5 rounded-xl border transition cursor-pointer ${
+                          selected
+                            ? 'bg-emerald-50 border-emerald-400 text-emerald-900 font-bold'
+                            : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-300'
+                        }`}
+                      >
+                        <span className="font-mono font-black mr-1">{opt})</span>
+                        {q.options[opt]}
+                      </button>
+                    );
+                  })}
+                </div>
+                {q.explanation && (
+                  <p className="text-[11px] text-slate-500">
+                    <strong className="text-slate-700">Key ({q.correctAnswer}):</strong>{' '}
+                    {q.explanation}
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function CreateQuestionPaperPage() {
   const params = useParams();
   const examId = (params?.id as string) || '';
@@ -550,6 +887,7 @@ export default function CreateQuestionPaperPage() {
 
   // Multi-set state management & setting flag
   const [multiSetEnabled, setMultiSetEnabled] = useState<boolean>(true);
+  const [shuffleOptionsEnabled, setShuffleOptionsEnabled] = useState<boolean>(true);
   const [activeSet, setActiveSet] = useState<SetKey>('SET_A');
   const [allSetsQuestions, setAllSetsQuestions] = useState<Record<SetKey, QuestionItem[]>>({
     SET_A: [],
@@ -580,6 +918,7 @@ export default function CreateQuestionPaperPage() {
     return cloned.map((q, idx) => ({
       ...q,
       id: idx + 1,
+      questionNumber: idx + 1,
     }));
   };
 
@@ -629,9 +968,13 @@ export default function CreateQuestionPaperPage() {
                 val === 'A' || val === 'B' || val === 'C' || val === 'D'
                   ? val
                   : 'Select Correct Option';
+              const text = String(q.questionText ?? q.question ?? '');
               return {
                 ...q,
                 id: idx + 1,
+                questionNumber: idx + 1,
+                questionText: text,
+                question: text,
                 correctAnswer: validAnswer,
               };
             });
@@ -645,7 +988,9 @@ export default function CreateQuestionPaperPage() {
                   : 'Select Correct Option';
               return {
                 id: i + 1,
+                questionNumber: i + 1,
                 questionText: '',
+                question: '',
                 options: { A: '', B: '', C: '', D: '' },
                 correctAnswer: validAnswer,
               };
@@ -674,6 +1019,72 @@ export default function CreateQuestionPaperPage() {
       loadData();
     }
   }, [examId]);
+
+  const persistSetsToExam = useCallback(
+    async (
+      updatedSets: Record<SetKey, QuestionItem[]>,
+      explicitAnswerKeys?: Record<SetKey, Record<number, OptionLetter>>,
+      redirectAfterSave = false
+    ) => {
+      if (!exam) return;
+
+      const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
+        SET_A: {},
+        SET_B: {},
+        SET_C: {},
+        SET_D: {},
+      };
+
+      SET_KEYS.forEach((setKey) => {
+        updatedSets[setKey].forEach((q) => {
+          if (q.correctAnswer && q.correctAnswer !== 'Select Correct Option') {
+            multiSetAnswerKeys[setKey][q.id] = q.correctAnswer;
+          } else if (explicitAnswerKeys?.[setKey]?.[q.id]) {
+            multiSetAnswerKeys[setKey][q.id] = explicitAnswerKeys[setKey][q.id];
+          }
+        });
+      });
+
+      const answerKeysBySet = {
+        A: multiSetAnswerKeys.SET_A,
+        B: multiSetAnswerKeys.SET_B,
+        C: multiSetAnswerKeys.SET_C,
+        D: multiSetAnswerKeys.SET_D,
+      };
+
+      const updatedExam: LocalExam = {
+        ...exam,
+        totalQuestions: updatedSets.SET_A.length,
+        questionPaper: updatedSets.SET_A,
+        answerKey: multiSetEnabled
+          ? {
+              ...multiSetAnswerKeys.SET_A,
+              A: multiSetAnswerKeys.SET_A,
+              B: multiSetAnswerKeys.SET_B,
+              C: multiSetAnswerKeys.SET_C,
+              D: multiSetAnswerKeys.SET_D,
+            }
+          : multiSetAnswerKeys[activeSet],
+        answerKeysBySet,
+        answerKeys: multiSetAnswerKeys,
+        allSetsQuestions: updatedSets,
+        instructions,
+        examSet: activeSet,
+        syncStatus: 'pending',
+      } as LocalExam;
+
+      await db.exams.put(updatedExam);
+      setExam(updatedExam);
+      setAllSetsQuestions(updatedSets);
+      setQuestions(updatedSets[activeSet] || []);
+
+      if (redirectAfterSave) {
+        alert('Question papers and answer keys saved successfully to IndexedDB!');
+        router.push(`/exams/${examId}`);
+      }
+    },
+    [exam, multiSetEnabled, activeSet, instructions, examId, router]
+  );
 
   // Download Answer Key CSV Template matching current upload scope ('ALL_SETS' or 'SPECIFIC_SET')
   const handleDownloadAnswerKeyTemplate = () => {
@@ -827,7 +1238,9 @@ export default function CreateQuestionPaperPage() {
         for (let idx = list.length; idx < maxQNum; idx++) {
           list.push({
             id: idx + 1,
+            questionNumber: idx + 1,
             questionText: '',
+            question: '',
             options: { A: '', B: '', C: '', D: '' },
             correctAnswer: 'Select Correct Option',
           });
@@ -857,54 +1270,7 @@ export default function CreateQuestionPaperPage() {
               SET_D: applyAnswersToSet(currentSets.SET_D, parsedBySet.SET_D),
             };
 
-      const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
-        SET_A: {},
-        SET_B: {},
-        SET_C: {},
-        SET_D: {},
-      };
-
-      SET_KEYS.forEach((setKey) => {
-        updatedSets[setKey].forEach((q) => {
-          if (q.correctAnswer && q.correctAnswer !== 'Select Correct Option') {
-            multiSetAnswerKeys[setKey][q.id] = q.correctAnswer;
-          }
-        });
-      });
-
-      const answerKeysBySet = {
-        A: multiSetAnswerKeys.SET_A,
-        B: multiSetAnswerKeys.SET_B,
-        C: multiSetAnswerKeys.SET_C,
-        D: multiSetAnswerKeys.SET_D,
-      };
-
-      const updatedExam: LocalExam = {
-        ...exam,
-        totalQuestions: updatedSets.SET_A.length,
-        questionPaper: updatedSets.SET_A,
-        answerKey: multiSetEnabled
-          ? {
-              ...multiSetAnswerKeys.SET_A,
-              A: multiSetAnswerKeys.SET_A,
-              B: multiSetAnswerKeys.SET_B,
-              C: multiSetAnswerKeys.SET_C,
-              D: multiSetAnswerKeys.SET_D,
-            }
-          : multiSetAnswerKeys[activeSet],
-        answerKeysBySet,
-        answerKeys: multiSetAnswerKeys,
-        allSetsQuestions: updatedSets,
-        instructions,
-        examSet: activeSet,
-        syncStatus: 'pending',
-      } as LocalExam;
-
-      await db.exams.put(updatedExam);
-
-      setExam(updatedExam);
-      setAllSetsQuestions(updatedSets);
-      setQuestions(updatedSets[activeSet]);
+      await persistSetsToExam(updatedSets, undefined, false);
 
       const scopeMsg =
         keyUploadScope === 'SPECIFIC_SET'
@@ -969,9 +1335,12 @@ export default function CreateQuestionPaperPage() {
 
       const saveCurrentQuestion = () => {
         if (currentQ && currentQ.questionText) {
+          const text = currentQ.questionText.trim();
           parsedQuestions.push({
             id: parsedQuestions.length + 1,
-            questionText: currentQ.questionText.trim(),
+            questionNumber: parsedQuestions.length + 1,
+            questionText: text,
+            question: text,
             options: { ...currentOptions },
             correctAnswer: currentAns,
           });
@@ -1017,18 +1386,23 @@ export default function CreateQuestionPaperPage() {
       const indexedQuestions = parsedQuestions.map((q, idx) => ({
         ...q,
         id: idx + 1,
+        questionNumber: idx + 1,
       }));
 
       if (indexedQuestions.length > 0) {
-        const updatedVariants: Record<SetKey, QuestionItem[]> = {
-          SET_A: indexedQuestions,
-          SET_B: generateShuffledVariant(indexedQuestions, 13),
-          SET_C: generateShuffledVariant(indexedQuestions, 29),
-          SET_D: generateShuffledVariant(indexedQuestions, 47),
-        };
+        const built = buildMultiSetExamData(indexedQuestions, {
+          examId,
+          subjects: exam?.subjects,
+          shuffleOptions: multiSetEnabled ? shuffleOptionsEnabled : false,
+          deterministic: true,
+          avoidSetCollisions: true,
+        });
+
+        const updatedVariants: Record<SetKey, QuestionItem[]> =
+          built.allSetsQuestions as Record<SetKey, QuestionItem[]>;
 
         setAllSetsQuestions(updatedVariants);
-        setQuestions(indexedQuestions);
+        setQuestions(updatedVariants['SET_A']);
         setActiveSet('SET_A');
         alert(
           `Successfully imported ${indexedQuestions.length} questions with continuous numbering (1 to ${indexedQuestions.length})!`
@@ -1056,13 +1430,17 @@ export default function CreateQuestionPaperPage() {
   };
 
   const handleDeleteQuestion = (id: number) => {
-    const updated = questions.filter((q) => q.id !== id).map((q, idx) => ({ ...q, id: idx + 1 }));
+    const updated = questions
+      .filter((q) => q.id !== id)
+      .map((q, idx) => ({ ...q, id: idx + 1, questionNumber: idx + 1 }));
     setQuestions(updated);
     setAllSetsQuestions((prev) => ({ ...prev, [activeSet]: updated }));
   };
 
   const handleQuestionChange = (id: number, text: string) => {
-    const updated = questions.map((q) => (q.id === id ? { ...q, questionText: text } : q));
+    const updated = questions.map((q) =>
+      q.id === id ? { ...q, questionText: text, question: text } : q
+    );
     setQuestions(updated);
     setAllSetsQuestions((prev) => ({ ...prev, [activeSet]: updated }));
   };
@@ -1092,53 +1470,7 @@ export default function CreateQuestionPaperPage() {
         ...allSetsQuestions,
         [activeSet]: questions,
       };
-
-      const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
-        SET_A: {},
-        SET_B: {},
-        SET_C: {},
-        SET_D: {},
-      };
-
-      SET_KEYS.forEach((setKey) => {
-        currentSets[setKey].forEach((q) => {
-          if (q.correctAnswer && q.correctAnswer !== 'Select Correct Option') {
-            multiSetAnswerKeys[setKey][q.id] = q.correctAnswer;
-          }
-        });
-      });
-
-      const answerKeysBySet = {
-        A: multiSetAnswerKeys.SET_A,
-        B: multiSetAnswerKeys.SET_B,
-        C: multiSetAnswerKeys.SET_C,
-        D: multiSetAnswerKeys.SET_D,
-      };
-
-      const updatedExam: LocalExam = {
-        ...exam,
-        totalQuestions: currentSets.SET_A.length,
-        questionPaper: currentSets.SET_A,
-        answerKey: multiSetEnabled
-          ? {
-              ...multiSetAnswerKeys.SET_A,
-              A: multiSetAnswerKeys.SET_A,
-              B: multiSetAnswerKeys.SET_B,
-              C: multiSetAnswerKeys.SET_C,
-              D: multiSetAnswerKeys.SET_D,
-            }
-          : multiSetAnswerKeys[activeSet],
-        answerKeysBySet,
-        answerKeys: multiSetAnswerKeys,
-        allSetsQuestions: currentSets,
-        instructions,
-        examSet: activeSet,
-        syncStatus: 'pending',
-      } as LocalExam;
-
-      await db.exams.put(updatedExam);
-      alert('Question papers and answer keys saved successfully to IndexedDB!');
-      router.push(`/exams/${examId}`);
+      await persistSetsToExam(currentSets, undefined, true);
     } catch (error) {
       console.error('Failed to save question paper:', error);
       alert('Error saving question paper to local storage.');
@@ -1242,8 +1574,8 @@ export default function CreateQuestionPaperPage() {
               {exam.examTitle}
             </h1>
             <p className="text-xs font-medium text-slate-500 mt-0.5">
-              Configure questions, upload question docs or answer keys (all sets or active set), and
-              preview print-ready booklets.
+              Generate MCQs by topic, upload question docs or answer keys, and preview print-ready
+              booklets.
             </p>
           </div>
         </div>
@@ -1321,25 +1653,48 @@ export default function CreateQuestionPaperPage() {
         </div>
       </div>
 
+      {/* Step 5: Mounted AI Topic Question & Answer Generator */}
+      <TopicGeneratorPanel
+        exam={exam}
+        multiSetEnabled={multiSetEnabled}
+        shuffleOptions={shuffleOptionsEnabled}
+        onApplyGeneratedSets={async (sets, answerKeys) => {
+          await persistSetsToExam(sets, answerKeys, false);
+          setActiveSet('SET_A');
+        }}
+      />
+
       {/* Multi-Set Tabs Bar */}
       {multiSetEnabled && (
-        <div className="w-full bg-white/95 backdrop-blur-md p-3 rounded-3xl shadow-lg shadow-slate-200/30 border border-slate-200/80 flex items-center gap-2 overflow-x-auto">
-          <div className="flex items-center gap-2 px-3 text-slate-400 font-black text-xs uppercase tracking-widest shrink-0">
-            <Layers size={15} className="text-indigo-600" /> Booklet Sets:
+        <div className="w-full bg-white/95 backdrop-blur-md p-3 rounded-3xl shadow-lg shadow-slate-200/30 border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 overflow-x-auto">
+          <div className="flex items-center gap-2 overflow-x-auto">
+            <div className="flex items-center gap-2 px-3 text-slate-400 font-black text-xs uppercase tracking-widest shrink-0">
+              <Layers size={15} className="text-indigo-600" /> Booklet Sets:
+            </div>
+            {SET_KEYS.map((setKey) => (
+              <button
+                key={setKey}
+                onClick={() => handleSetActiveSet(setKey)}
+                className={`px-5 py-2.5 rounded-2xl font-black text-xs tracking-wider transition-all cursor-pointer shrink-0 ${
+                  activeSet === setKey
+                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
+                    : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
+                }`}
+              >
+                {setKey.replace('_', ' ')} {setKey === 'SET_A' ? '(Master)' : '(Shuffled)'}
+              </button>
+            ))}
           </div>
-          {SET_KEYS.map((setKey) => (
-            <button
-              key={setKey}
-              onClick={() => handleSetActiveSet(setKey)}
-              className={`px-5 py-2.5 rounded-2xl font-black text-xs tracking-wider transition-all cursor-pointer shrink-0 ${
-                activeSet === setKey
-                  ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/30'
-                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-              }`}
-            >
-              {setKey.replace('_', ' ')} {setKey === 'SET_A' ? '(Master)' : '(Shuffled)'}
-            </button>
-          ))}
+
+          <label className="inline-flex items-center gap-2 px-3 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={shuffleOptionsEnabled}
+              onChange={(e) => setShuffleOptionsEnabled(e.target.checked)}
+              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+            />
+            <span>Shuffle A–D options on B/C/D</span>
+          </label>
         </div>
       )}
 
@@ -1374,8 +1729,8 @@ export default function CreateQuestionPaperPage() {
           {questions.length === 0 ? (
             <div className="w-full bg-white/95 backdrop-blur-md p-12 rounded-3xl border border-dashed border-slate-300 text-center text-slate-400 font-bold text-xs shadow-sm">
               <p>
-                No question fields configured for this exam set. Click &quot;Upload Doc&quot; or
-                &quot;Upload Answer Key&quot; above to populate questions.
+                No question fields configured for this exam set. Generate by topic above, or click
+                &quot;Upload Doc&quot; / &quot;Upload Answer Key&quot; to populate questions.
               </p>
             </div>
           ) : (
