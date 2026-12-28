@@ -6,25 +6,18 @@ import { useParams, useRouter } from 'next/navigation';
 import { db } from '@/lib/db';
 import ExamInstructions from '@/components/ExamInstructions';
 import { useProctoring } from '@/hooks/useProctoring';
-import { shuffleExamData } from '@/utils/examShuffle';
-import { 
-  Clock, 
-  AlertTriangle, 
-  ChevronLeft, 
-  ChevronRight, 
-  Send, 
-  ShieldAlert, 
-  CheckCircle2, 
+import { shuffleExamData, type QuestionItem } from '@/utils/examShuffle';
+import {
+  Clock,
+  AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
+  Send,
+  ShieldAlert,
   ShieldCheck,
   EyeOff,
-  Camera
+  Camera,
 } from 'lucide-react';
-
-interface QuestionItem {
-  id: number;
-  questionText: string;
-  options: { A: string; B: string; C: string; D: string };
-}
 
 export default function TakeExamPage() {
   const params = useParams();
@@ -54,7 +47,7 @@ export default function TakeExamPage() {
     setTerminationReason(reason);
 
     if (mediaStream) {
-      mediaStream.getTracks().forEach(track => track.stop());
+      mediaStream.getTracks().forEach((track) => track.stop());
     }
 
     setTimeout(() => {
@@ -73,10 +66,10 @@ export default function TakeExamPage() {
     hiddenVideoRef,
     mobileVideoRef,
     desktopVideoRef,
-    recordInfraction
+    recordInfraction,
   } = useProctoring({
     hasStarted,
-    onTerminate: handleTermination
+    onTerminate: handleTermination,
   });
 
   // Load exam and apply shuffling utilities on mount
@@ -90,22 +83,45 @@ export default function TakeExamPage() {
 
           let rawQuestions: QuestionItem[] = [];
           if (record.questionPaper && record.questionPaper.length > 0) {
-            rawQuestions = record.questionPaper;
+            rawQuestions = record.questionPaper.map((q: any, idx: number): QuestionItem => {
+              const text = String(q?.questionText ?? q?.question ?? '');
+              return {
+                ...q,
+                id: q?.id ?? idx + 1,
+                questionNumber: q?.questionNumber ?? q?.id ?? idx + 1,
+                questionText: text,
+                question: text,
+                options: {
+                  A: String(q?.options?.A ?? ''),
+                  B: String(q?.options?.B ?? ''),
+                  C: String(q?.options?.C ?? ''),
+                  D: String(q?.options?.D ?? ''),
+                },
+                correctAnswer: q?.correctAnswer ?? null,
+              };
+            });
           } else {
             const total = record.totalQuestions || 10;
             rawQuestions = Array.from({ length: total }, (_, i) => ({
               id: i + 1,
+              questionNumber: i + 1,
               questionText: `Sample Question #${i + 1}: What is the primary architectural advantage of offline-first progressive web applications?`,
+              question: `Sample Question #${i + 1}: What is the primary architectural advantage of offline-first progressive web applications?`,
               options: {
                 A: 'Enhanced client-side caching and local storage synchronization',
                 B: 'Constant reliance on high-speed cellular coverage',
                 C: 'Elimination of all relational database requirements',
-                D: 'Restricted multi-device compatibility'
-              }
+                D: 'Restricted multi-device compatibility',
+              },
+              correctAnswer: null,
             }));
           }
 
-          const processedQuestions = shuffleExamData(rawQuestions);
+          const processedQuestions = shuffleExamData(rawQuestions, record.subjects, 13, {
+            seedKey: examId || 'online-exam',
+            shuffleOptions: false,
+            deterministic: true,
+          });
           setQuestions(processedQuestions);
           if (processedQuestions.length > 0) {
             setVisited({ [processedQuestions[0].id]: true });
@@ -148,8 +164,14 @@ export default function TakeExamPage() {
       if (document.hidden) recordInfraction('Tab switch or window minimization detected.');
     };
     const handleWindowBlur = () => recordInfraction('Focus lost from exam window.');
-    const handleCopyPaste = (e: ClipboardEvent) => { e.preventDefault(); recordInfraction('Attempted unauthorized copy/paste action.'); };
-    const handleContextMenu = (e: MouseEvent) => { e.preventDefault(); recordInfraction('Attempted unauthorized right-click action.'); };
+    const handleCopyPaste = (e: ClipboardEvent) => {
+      e.preventDefault();
+      recordInfraction('Attempted unauthorized copy/paste action.');
+    };
+    const handleContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      recordInfraction('Attempted unauthorized right-click action.');
+    };
 
     document.addEventListener('fullscreenchange', handleFullScreenChange);
     document.addEventListener('visibilitychange', handleVisibilityChange);
@@ -171,7 +193,7 @@ export default function TakeExamPage() {
   const handleSubmitExam = async (isAutoSubmit = false) => {
     if (submitting || isTerminated) return;
     setSubmitting(true);
-    if (mediaStream) mediaStream.getTracks().forEach(track => track.stop());
+    if (mediaStream) mediaStream.getTracks().forEach((track) => track.stop());
 
     if (isAutoSubmit) {
       setTimeUpModal(true);
@@ -221,7 +243,10 @@ export default function TakeExamPage() {
       <div className="flex flex-col justify-center items-center min-h-screen bg-slate-50 text-slate-900 gap-4">
         <h1 className="text-xl font-black">Assessment Not Found</h1>
         <p className="text-sm text-slate-500">The requested exam session is unavailable.</p>
-        <button onClick={() => router.push('/dashboard')} className="px-5 py-2.5 bg-slate-900 text-white rounded-2xl text-xs font-black uppercase tracking-wider cursor-pointer">
+        <button
+          onClick={() => router.push('/dashboard')}
+          className="px-5 py-2.5 bg-slate-900 text-white rounded-2xl text-xs font-black uppercase tracking-wider cursor-pointer"
+        >
           Return to Dashboard
         </button>
       </div>
@@ -257,16 +282,24 @@ export default function TakeExamPage() {
         </div>
 
         <div className="flex items-center gap-3 w-full sm:w-auto justify-between sm:justify-end">
-          <div className={`flex items-center gap-1.5 px-3 py-2 rounded-2xl border text-xs font-black uppercase tracking-wider ${
-            integrityScore > 80 ? 'bg-emerald-50 text-emerald-700 border-emerald-200' : integrityScore > 50 ? 'bg-amber-50 text-amber-700 border-amber-200' : 'bg-rose-50 text-rose-700 border-rose-200'
-          }`}>
+          <div
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-2xl border text-xs font-black uppercase tracking-wider ${
+              integrityScore > 80
+                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                : integrityScore > 50
+                ? 'bg-amber-50 text-amber-700 border-amber-200'
+                : 'bg-rose-50 text-rose-700 border-rose-200'
+            }`}
+          >
             {integrityScore > 80 ? <ShieldCheck size={15} /> : <ShieldAlert size={15} />}
             <span>Integrity: {integrityScore}%</span>
           </div>
 
-          <div className={`flex items-center gap-2 px-4 py-2 rounded-2xl border shadow-2xs font-mono font-black text-sm sm:text-base ${
-            timeLeft <= 60 ? 'bg-rose-50 text-rose-600 border-rose-200 animate-pulse' : 'bg-slate-900 text-white border-slate-900'
-          }`}>
+          <div
+            className={`flex items-center gap-2 px-4 py-2 rounded-2xl border shadow-2xs font-mono font-black text-sm sm:text-base ${
+              timeLeft <= 60 ? 'bg-rose-50 text-rose-600 border-rose-200 animate-pulse' : 'bg-slate-900 text-white border-slate-900'
+            }`}
+          >
             <Clock size={16} />
             <span>{formatTime(timeLeft)}</span>
           </div>
@@ -302,12 +335,7 @@ export default function TakeExamPage() {
           <span className="text-xs font-black text-slate-900 uppercase tracking-wider">AI Vision Active</span>
         </div>
         <div className="w-28 h-20 bg-slate-900 rounded-xl overflow-hidden border border-slate-800 flex items-center justify-center shadow-inner">
-          <video 
-            ref={mobileVideoRef}
-            className="w-full h-full object-cover -scale-x-100" 
-            muted 
-            playsInline 
-          />
+          <video ref={mobileVideoRef} className="w-full h-full object-cover -scale-x-100" muted playsInline />
         </div>
       </div>
 
@@ -321,7 +349,7 @@ export default function TakeExamPage() {
             </div>
 
             <div className="text-sm sm:text-base font-bold text-slate-900 leading-relaxed">
-              {currentQ.questionText}
+              {currentQ.questionText ?? currentQ.question}
             </div>
 
             <div className="space-y-3 pt-2">
@@ -330,14 +358,20 @@ export default function TakeExamPage() {
                 return (
                   <button
                     key={optKey}
-                    onClick={() => setAnswers(prev => ({ ...prev, [currentQ.id]: optKey }))}
+                    onClick={() => setAnswers((prev) => ({ ...prev, [currentQ.id]: optKey }))}
                     className={`w-full text-left p-4 rounded-2xl border transition-all flex items-center gap-4 cursor-pointer text-xs sm:text-sm font-medium ${
-                      isSelected ? 'bg-indigo-50/80 border-indigo-600 text-indigo-900 shadow-sm ring-1 ring-indigo-600' : 'bg-slate-50/50 hover:bg-slate-50 border-slate-200 text-slate-700'
+                      isSelected
+                        ? 'bg-indigo-50/80 border-indigo-600 text-indigo-900 shadow-sm ring-1 ring-indigo-600'
+                        : 'bg-slate-50/50 hover:bg-slate-50 border-slate-200 text-slate-700'
                     }`}
                   >
-                    <span className={`w-8 h-8 rounded-xl font-mono font-black text-xs flex items-center justify-center shrink-0 border ${
-                      isSelected ? 'bg-indigo-600 text-white border-indigo-600' : 'bg-white text-slate-600 border-slate-200'
-                    }`}>
+                    <span
+                      className={`w-8 h-8 rounded-xl font-mono font-black text-xs flex items-center justify-center shrink-0 border ${
+                        isSelected
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
                       {optKey}
                     </span>
                     <span className="flex-1">{currentQ.options[optKey]}</span>
@@ -349,7 +383,7 @@ export default function TakeExamPage() {
 
           <div className="flex items-center justify-between pt-6 border-t border-slate-100 gap-3">
             <button
-              onClick={() => setCurrentIndex(prev => prev - 1)}
+              onClick={() => setCurrentIndex((prev) => prev - 1)}
               disabled={currentIndex === 0}
               className="px-4 py-2.5 rounded-xl border border-slate-200 text-xs font-black uppercase tracking-wider text-slate-700 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 transition cursor-pointer flex items-center gap-1.5"
             >
@@ -358,7 +392,7 @@ export default function TakeExamPage() {
 
             {currentIndex < questions.length - 1 ? (
               <button
-                onClick={() => setCurrentIndex(prev => prev + 1)}
+                onClick={() => setCurrentIndex((prev) => prev + 1)}
                 className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black uppercase tracking-wider shadow-md transition cursor-pointer flex items-center gap-1.5"
               >
                 Next <ChevronRight size={15} />
@@ -369,7 +403,7 @@ export default function TakeExamPage() {
                 disabled={submitting}
                 className="px-6 py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 text-white text-xs font-black uppercase tracking-wider shadow-md transition cursor-pointer flex items-center gap-2"
               >
-                <Send size={15} /> Finish & Submit
+                <Send size={15} /> Finish &amp; Submit
               </button>
             )}
           </div>
