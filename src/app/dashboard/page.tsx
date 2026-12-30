@@ -19,7 +19,8 @@ import {
   FolderKanban,
   ChevronDown,
 } from 'lucide-react';
-import { db, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
+import { db, listTenantExams, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import { examviaSyncEngine } from '@/lib/syncEngine';
 import LogOutButton from '@/components/LogOutButton';
 
@@ -38,12 +39,19 @@ export default function DashboardPage() {
   const dropdownRef = useRef<HTMLDivElement | null>(null);
 
   const refreshFromLocalDb = useCallback(async () => {
+    const activeTenantId = getActiveTenantId();
     const [localExams, localStudents] = await Promise.all([
-      db.exams.toArray(),
+      listTenantExams(activeTenantId),
       db.studentRecords.toArray(),
     ]);
+
+    const tenantExamIds = new Set(localExams.map((e) => e.id));
+    const tenantStudents = localStudents.filter((s: any) =>
+      s?.tenantId ? s.tenantId === activeTenantId : tenantExamIds.has(s.examId)
+    );
+
     setExams(localExams);
-    setAllStudents(localStudents);
+    setAllStudents(tenantStudents);
   }, []);
 
   useEffect(() => {
@@ -255,7 +263,7 @@ export default function DashboardPage() {
                 <div className="max-h-64 overflow-y-auto divide-y divide-slate-100/60 p-1">
                   {exams.length === 0 ? (
                     <div className="px-3 py-4 text-center text-xs text-slate-400 font-semibold">
-                      No exams  available
+                      No exams available
                     </div>
                   ) : (
                     exams.map((ex) => (

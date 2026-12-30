@@ -1,16 +1,25 @@
 // app/omr-scanner/page.tsx
 'use client';
 
-import React from 'react';
+import React, { useMemo } from 'react';
+import { useParams, useSearchParams } from 'next/navigation';
 import OMRScanner from '@/components/OMRScanner';
-import { useParams, useRouter } from 'next/navigation';
+import { getActiveTenantId } from '@/lib/tenant';
+
 export default function OMRScannerPage() {
   const params = useParams();
-    const examId = (params?.id as string) || '';
-    const router = useRouter();
+  const searchParams = useSearchParams();
+
+  const examId =
+    (params?.id as string) ||
+    searchParams.get('examId') ||
+    '';
+
+  const tenantId = useMemo(() => getActiveTenantId(), []);
+
   return (
     <main style={pageStyles.main}>
-      <OMRScanner examId={examId}/>
+      <OMRScanner examId={examId} tenantId={tenantId} />
     </main>
   );
 }
@@ -20,6 +29,6 @@ const pageStyles: Record<string, React.CSSProperties> = {
     minHeight: '100vh',
     backgroundColor: '#f8fafc',
     paddingTop: '16px',
-    paddingBottom: '40px'
-  }
+    paddingBottom: '40px',
+  },
 };

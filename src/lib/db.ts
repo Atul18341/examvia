@@ -14,6 +14,7 @@ export interface QuestionItem {
 
 export interface LocalExam {
   id?: string;
+  tenantId: string;
   examTitle: string;
   examMode: 'offline' | 'online';
   durationMinutes: number;
@@ -34,6 +35,7 @@ export interface LocalExam {
 
 export interface StudentRecord {
   id: string;
+  tenantId?: string;
   examId: string;
   name: string;
   rollNo: string;
@@ -53,6 +55,7 @@ export interface StudentRecord {
 
 export interface PendingScan {
   id?: number;
+  tenantId?: string;
   examId: string;
   studentRoll: string;
   answers: Record<string, string>;
@@ -69,21 +72,103 @@ export interface ExamKey {
   syncStatus?: 'pending' | 'synced';
 }
 
+export interface OrgProfileRecord {
+  id: string; // Same as tenantId for 1:1 tenant isolation
+  tenantId: string;
+  organizerName: string;
+  address: string;
+  footerText: string;
+  logoUrl: string;
+  logoDataUri: string;
+  objectKey: string;
+  role?: string;
+  updatedAt: string;
+  syncStatus: 'pending' | 'synced';
+}
+
 export class ExamViaDatabase extends Dexie {
   scans!: Table<PendingScan, number>;
   keys!: Table<ExamKey, string>;
   exams!: Table<LocalExam, string>;
   studentRecords!: Table<StudentRecord, string>;
+  orgProfile!: Table<OrgProfileRecord, string>;
 
   constructor() {
     super('ExamViaLocalDB');
-    this.version(3).stores({
+
+    this.version(4).stores({
       scans: '++id, examId, studentRoll, syncStatus, synced',
       keys: 'examId, syncStatus',
-      exams: 'id, examTitle, examMode, createdAt, syncStatus',
+      exams: 'id, tenantId, examTitle, examMode, createdAt, syncStatus',
       studentRecords: 'id, examId, rollNo, syncStatus',
+    });
+
+    this.version(5).stores({
+      scans: '++id, tenantId, examId, studentRoll, syncStatus, synced',
+      keys: 'examId, syncStatus',
+      exams: 'id, tenantId, examTitle, examMode, createdAt, syncStatus',
+      studentRecords: 'id, tenantId, examId, rollNo, syncStatus',
+      orgProfile: 'id, tenantId, syncStatus',
     });
   }
 }
 
 export const db = new ExamViaDatabase();
+
+/**
+ * Safe single-exam read: prevents cross-tenant ID guessing in IndexedDB.
+ */
+export async function getTenantExam(
+  tenantId: string,
+  examId: string
+): Promise<LocalExam | undefined> {
+  const record = await db.exams.get(examId);
+  if (!record || record.tenantId !== tenantId) {
+    return undefined;
+  }
+  return record;
+}
+
+/**
+ * Lists only exams belonging to the active coaching institute.
+ */
+export async function listTenantExams(tenantId: string): Promise<LocalExam[]> {
+  return db.exams.where('tenantId').equals(tenantId).toArray();
+}
+
+/**
+ * Safe single-tenant institute profile read.
+ */
+export async function getTenantOrgProfile(
+  tenantId: string
+): Promise<OrgProfileRecord | undefined> {
+  const cleanTenantId = tenantId.trim();
+  if (!cleanTenantId) return undefined;
+  const record = await db.orgProfile.get(cleanTenantId);
+  if (!record || record.tenantId !== cleanTenantId) {
+    return undefined;
+  }
+  return record;
+}
+
+/**
+ * Writes institute profile & offline PDF logo cache scoped by tenantId.
+ */
+export async function saveTenantOrgProfile(
+  profile: Omit<OrgProfileRecord, 'id' | 'updatedAt' | 'syncStatus'> & {
+    id?: string;
+    updatedAt?: string;
+    syncStatus?: 'pending' | 'synced';
+  }
+): Promise<OrgProfileRecord> {
+  const cleanTenantId = profile.tenantId.trim();
+  const record: OrgProfileRecord = {
+    ...profile,
+    id: cleanTenantId,
+    tenantId: cleanTenantId,
+    updatedAt: profile.updatedAt || new Date().toISOString(),
+    syncStatus: profile.syncStatus ?? 'pending',
+  };
+  await db.orgProfile.put(record);
+  return record;
+}

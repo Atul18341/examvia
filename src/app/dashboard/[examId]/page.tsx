@@ -32,11 +32,13 @@ import {
   Search,
   ArrowUpDown,
 } from 'lucide-react';
-import { db, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
+import { db, getTenantExam, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import { examviaSyncEngine } from '@/lib/syncEngine';
 import LogOutButton from '@/components/LogOutButton';
 
 interface DashboardStudentRecord extends DbStudentRecord {
+  tenantId?: string;
   checkedIn: boolean;
   checkInTime?: string;
   bookletSet?: 'A' | 'B' | 'C' | 'D';
@@ -125,14 +127,19 @@ export default function ExamDashboardPage() {
 
   const loadExamData = useCallback(async () => {
     if (!examId) return;
+    const activeTenantId = getActiveTenantId();
     const [foundExam, rawRecords] = await Promise.all([
-      db.exams.get(examId),
+      getTenantExam(activeTenantId, examId),
       db.studentRecords.where('examId').equals(examId).toArray(),
     ]);
 
+    const tenantRecords = rawRecords.filter((item: any) =>
+      item?.tenantId ? item.tenantId === activeTenantId : Boolean(foundExam)
+    );
+
     setExam(foundExam || null);
     setStudents(
-      rawRecords
+      tenantRecords
         .map((item) => {
           const extended = item as DashboardStudentRecord;
           const resolvedOmrUrl =
@@ -141,6 +148,7 @@ export default function ExamDashboardPage() {
 
           return {
             ...item,
+            tenantId: extended.tenantId || (foundExam as any)?.tenantId || activeTenantId,
             checkedIn:
               extended.checkedIn !== undefined
                 ? Boolean(extended.checkedIn)
@@ -158,6 +166,7 @@ export default function ExamDashboardPage() {
     let isMounted = true;
 
     async function initWorkspace() {
+      const activeTenantId = getActiveTenantId();
       try {
         await loadExamData();
       } catch (err) {
@@ -171,7 +180,10 @@ export default function ExamDashboardPage() {
       if (typeof navigator !== 'undefined' && navigator.onLine && examId) {
         try {
           if (isMounted) setIsSyncing(true);
-          const result = await examviaSyncEngine.syncPendingData({ examId });
+          const result = await examviaSyncEngine.syncPendingData({
+            examId,
+            tenantId: activeTenantId,
+          });
           if (!isMounted) return;
           if (result.success) {
             await loadExamData();
@@ -277,6 +289,8 @@ export default function ExamDashboardPage() {
     const existing = students.find((s) => s.id === editingStudent.id);
     if (!existing) return;
 
+    const activeTenantId = getActiveTenantId((exam as any)?.tenantId || existing.tenantId);
+
     const cleanRollNo = editingStudent.rollNo.trim();
     const cleanName = editingStudent.name.trim();
     if (!cleanRollNo || !cleanName) {
@@ -301,8 +315,7 @@ export default function ExamDashboardPage() {
       nextMarksScored = parsedMarks;
     }
 
-    const computedMaxMarks =
-      existing.maxMarks ;
+    const computedMaxMarks = existing.maxMarks;
 
     const nextPassed =
       nextMarksScored !== undefined
@@ -313,6 +326,7 @@ export default function ExamDashboardPage() {
 
     const updatedRecord: DashboardStudentRecord = {
       ...existing,
+      tenantId: activeTenantId,
       rollNo: cleanRollNo,
       name: cleanName,
       checkedIn: editingStudent.checkedIn,
@@ -482,9 +496,13 @@ export default function ExamDashboardPage() {
     if (isSyncing || !examId) return;
     setIsSyncing(true);
     setSyncError(null);
+    const activeTenantId = getActiveTenantId((exam as any)?.tenantId);
 
     try {
-      const result = await examviaSyncEngine.syncPendingData({ examId });
+      const result = await examviaSyncEngine.syncPendingData({
+        examId,
+        tenantId: activeTenantId,
+      });
       if (result.success) {
         await loadExamData();
       } else {
@@ -495,7 +513,7 @@ export default function ExamDashboardPage() {
     } finally {
       setIsSyncing(false);
     }
-  }, [isSyncing, examId, loadExamData]);
+  }, [isSyncing, examId, exam, loadExamData]);
 
   const handleDeleteExam = async () => {
     if (!exam?.id) return;
@@ -509,7 +527,13 @@ export default function ExamDashboardPage() {
     e.preventDefault();
     if (!editingExam?.id) return;
 
-    const examToSave = { ...editingExam, syncStatus: 'pending' as const };
+    const activeTenantId = getActiveTenantId((editingExam as any).tenantId || (exam as any)?.tenantId);
+    const examToSave = {
+      ...editingExam,
+      tenantId: activeTenantId,
+      syncStatus: 'pending' as const,
+    } as LocalExam;
+
     await db.exams.put(examToSave);
     setExam(examToSave);
     setIsEditModalOpen(false);
@@ -606,6 +630,8 @@ export default function ExamDashboardPage() {
     const file = e.target.files?.[0];
     if (!file || !examId) return;
 
+    const activeTenantId = getActiveTenantId((exam as any)?.tenantId);
+
     const reader = new FileReader();
     reader.onload = async (event) => {
       try {
@@ -667,6 +693,7 @@ export default function ExamDashboardPage() {
 
           const record: DashboardStudentRecord = {
             id: existing?.id || `${examId}-${rollNo}`,
+            tenantId: existing?.tenantId || activeTenantId,
             examId,
             rollNo,
             name,
@@ -694,7 +721,7 @@ export default function ExamDashboardPage() {
         }
 
         if (upsertedRecords.length > 0) {
-          await db.studentRecords.bulkPut(upsertedRecords);
+          await db.studentRecords.bulkPut(upsertedRecords as DbStudentRecord[]);
           await loadExamData();
         }
 
@@ -729,7 +756,7 @@ export default function ExamDashboardPage() {
       <div className="min-h-screen flex flex-col items-center justify-center bg-slate-50 p-6 text-center space-y-4">
         <h2 className="text-xl font-black text-slate-900">Exam Blueprint Not Found</h2>
         <p className="text-xs text-slate-500 max-w-md">
-          No blueprint with ID <span className="font-mono font-bold">{examId}</span> exists in local storage.
+          No blueprint with ID <span className="font-mono font-bold">{examId}</span> exists for your active coaching workspace.
         </p>
         <Link
           href="/dashboard"

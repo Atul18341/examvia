@@ -3,7 +3,8 @@
 
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { db, LocalExam } from '@/lib/db';
+import { db, getTenantExam, LocalExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import {
   Loader2,
   Trash2,
@@ -67,7 +68,6 @@ function parseCsvLine(line: string): string[] {
   return result;
 }
 
-// Register Noto Sans font for proper Hindi & multilingual support
 Font.register({
   family: 'NotoSans',
   fonts: [
@@ -76,7 +76,6 @@ Font.register({
   ],
 });
 
-// Styles for @react-pdf/renderer mirroring the professional OMR Sheet header layout
 const pdfStyles = StyleSheet.create({
   page: {
     flexDirection: 'column',
@@ -535,6 +534,7 @@ const ExamPaperPDF = ({
 
 interface TopicGeneratorPanelProps {
   exam: LocalExam;
+  tenantId: string;
   multiSetEnabled: boolean;
   shuffleOptions: boolean;
   onApplyGeneratedSets: (
@@ -546,6 +546,7 @@ interface TopicGeneratorPanelProps {
 
 function TopicGeneratorPanel({
   exam,
+  tenantId,
   multiSetEnabled,
   shuffleOptions,
   onApplyGeneratedSets,
@@ -575,6 +576,7 @@ function TopicGeneratorPanel({
       const res = await fetch('/api/exams/generate-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           topic: topic.trim(),
           level: level.trim(),
@@ -639,7 +641,7 @@ function TopicGeneratorPanel({
 
     try {
       const payload = buildMultiSetExamData(draftQuestions, {
-        examId: exam.id,
+        examId: `${tenantId}:${exam.id}`,
         subjects: exam.subjects,
         shuffleOptions: multiSetEnabled ? shuffleOptions : false,
         deterministic: true,
@@ -870,22 +872,20 @@ export default function CreateQuestionPaperPage() {
   const answerKeyInputRef = useRef<HTMLInputElement>(null);
 
   const [exam, setExam] = useState<LocalExam | null>(null);
+  const [activeTenantId, setActiveTenantId] = useState<string>('default-coaching');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [downloading, setDownloading] = useState(false);
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
 
-  // Answer key upload scope: 'ALL_SETS' (A, B, C, D) or 'SPECIFIC_SET' (activeSet only)
   const [keyUploadScope, setKeyUploadScope] = useState<'ALL_SETS' | 'SPECIFIC_SET'>('ALL_SETS');
 
-  // Organization branding & QR state
   const [orgProfile, setOrgProfile] = useState({
     organizerName: "LET'S INSPIRE BIHAR MADHUBANI CHAPTER",
     logoDataUri: '',
   });
   const [qrDataUrl, setQrDataUrl] = useState<string>('');
 
-  // Multi-set state management & setting flag
   const [multiSetEnabled, setMultiSetEnabled] = useState<boolean>(true);
   const [shuffleOptionsEnabled, setShuffleOptionsEnabled] = useState<boolean>(true);
   const [activeSet, setActiveSet] = useState<SetKey>('SET_A');
@@ -900,7 +900,6 @@ export default function CreateQuestionPaperPage() {
     '1. Candidates must write their Roll Number clearly in the boxes provided above.\n2. Read all instructions carefully. All questions are compulsory.\n3. Use only Blue or Black Ballpoint Pen to darken bubbles on OMR sheet.\n4. Rough work must be done only in the space provided at the end of this booklet.'
   );
 
-  // Deterministic Shuffling Utility for Sets B, C, D (maintaining continuous global question IDs)
   const generateShuffledVariant = (
     masterQuestions: QuestionItem[],
     seedOffset: number
@@ -924,6 +923,9 @@ export default function CreateQuestionPaperPage() {
 
   useEffect(() => {
     async function loadData() {
+      const tenantId = getActiveTenantId();
+      setActiveTenantId(tenantId);
+
       try {
         const savedProfile = localStorage.getItem('examvia_org_profile');
         if (savedProfile) {
@@ -935,7 +937,8 @@ export default function CreateQuestionPaperPage() {
         }
 
         const qrPayload = JSON.stringify({
-          examId: examId,
+          examId,
+          tenantId,
           platform: 'Examvia-LYSS',
         });
         const dataUrl = await QRCode.toDataURL(qrPayload, {
@@ -945,7 +948,7 @@ export default function CreateQuestionPaperPage() {
         });
         setQrDataUrl(dataUrl);
 
-        const record = await db.exams.get(examId);
+        const record = await getTenantExam(tenantId, examId);
         if (record) {
           setExam(record);
           if (record.instructions) {
@@ -1028,6 +1031,8 @@ export default function CreateQuestionPaperPage() {
     ) => {
       if (!exam) return;
 
+      const resolvedTenantId = getActiveTenantId((exam as any).tenantId || activeTenantId);
+
       const multiSetAnswerKeys: Record<SetKey, Record<number, string>> = {
         SET_A: {},
         SET_B: {},
@@ -1054,6 +1059,7 @@ export default function CreateQuestionPaperPage() {
 
       const updatedExam: LocalExam = {
         ...exam,
+        tenantId: resolvedTenantId,
         totalQuestions: updatedSets.SET_A.length,
         questionPaper: updatedSets.SET_A,
         answerKey: multiSetEnabled
@@ -1083,10 +1089,9 @@ export default function CreateQuestionPaperPage() {
         router.push(`/exams/${examId}`);
       }
     },
-    [exam, multiSetEnabled, activeSet, instructions, examId, router]
+    [exam, activeTenantId, multiSetEnabled, activeSet, instructions, examId, router]
   );
 
-  // Download Answer Key CSV Template matching current upload scope ('ALL_SETS' or 'SPECIFIC_SET')
   const handleDownloadAnswerKeyTemplate = () => {
     if (!exam) return;
 
@@ -1131,7 +1136,6 @@ export default function CreateQuestionPaperPage() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
-  // Handle Answer Key CSV Upload for either ALL_SETS (A-D) or SPECIFIC_SET (activeSet)
   const handleAnswerKeyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !exam) return;
@@ -1289,7 +1293,6 @@ export default function CreateQuestionPaperPage() {
     }
   };
 
-  // Handle Document Upload & Parsing using Robust State-Aware Fuzzy Parser (Immune to Decimal Collisions)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -1391,7 +1394,7 @@ export default function CreateQuestionPaperPage() {
 
       if (indexedQuestions.length > 0) {
         const built = buildMultiSetExamData(indexedQuestions, {
-          examId,
+          examId: `${activeTenantId}:${examId}`,
           subjects: exam?.subjects,
           shuffleOptions: multiSetEnabled ? shuffleOptionsEnabled : false,
           deterministic: true,
@@ -1527,7 +1530,7 @@ export default function CreateQuestionPaperPage() {
         </div>
         <h1 className="text-xl font-black">Exam Not Found</h1>
         <p className="text-sm font-medium text-slate-500">
-          No exam record found matching ID: {examId}
+          No exam record found matching ID: {examId} for your active coaching workspace.
         </p>
         <button
           onClick={() => router.push('/dashboard')}
@@ -1556,7 +1559,6 @@ export default function CreateQuestionPaperPage() {
         className="hidden"
       />
 
-      {/* Top Header Bar */}
       <div className="w-full flex flex-col sm:flex-row justify-between items-start sm:items-center bg-white/95 backdrop-blur-md p-5 sm:p-6 rounded-3xl shadow-xl shadow-slate-200/50 border border-slate-200/80 gap-4">
         <div className="flex items-center gap-3.5">
           <button
@@ -1653,9 +1655,9 @@ export default function CreateQuestionPaperPage() {
         </div>
       </div>
 
-      {/* Step 5: Mounted AI Topic Question & Answer Generator */}
       <TopicGeneratorPanel
         exam={exam}
+        tenantId={activeTenantId}
         multiSetEnabled={multiSetEnabled}
         shuffleOptions={shuffleOptionsEnabled}
         onApplyGeneratedSets={async (sets, answerKeys) => {
@@ -1664,7 +1666,6 @@ export default function CreateQuestionPaperPage() {
         }}
       />
 
-      {/* Multi-Set Tabs Bar */}
       {multiSetEnabled && (
         <div className="w-full bg-white/95 backdrop-blur-md p-3 rounded-3xl shadow-lg shadow-slate-200/30 border border-slate-200/80 flex flex-wrap items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-2 overflow-x-auto">
@@ -1698,7 +1699,6 @@ export default function CreateQuestionPaperPage() {
         </div>
       )}
 
-      {/* Main Split Layout */}
       <div className="w-full grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         <div className="w-full xl:col-span-7 flex flex-col gap-5">
           <div className="bg-white/95 backdrop-blur-md p-5 sm:p-6 rounded-3xl shadow-xl shadow-slate-200/40 border border-slate-200/80 space-y-4">
@@ -1814,7 +1814,6 @@ export default function CreateQuestionPaperPage() {
           )}
         </div>
 
-        {/* Right Side: Live Interactive PDF Preview Panel */}
         <div className="w-full xl:col-span-5 flex flex-col gap-4 sticky top-6">
           <div className="flex items-center justify-between px-1 bg-white/95 backdrop-blur-md p-3.5 rounded-2xl shadow-sm border border-slate-200/80">
             <div className="flex items-center gap-2">

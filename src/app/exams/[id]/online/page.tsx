@@ -1,9 +1,10 @@
-// app/exams/take/[id]/page.tsx
+
 'use client';
 
 import React, { useState, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { db } from '@/lib/db';
+import { getTenantExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import ExamInstructions from '@/components/ExamInstructions';
 import { useProctoring } from '@/hooks/useProctoring';
 import { shuffleExamData, type QuestionItem } from '@/utils/examShuffle';
@@ -72,11 +73,12 @@ export default function TakeExamPage() {
     onTerminate: handleTermination,
   });
 
-  // Load exam and apply shuffling utilities on mount
+  // Load tenant-scoped exam and apply shuffling utilities on mount
   useEffect(() => {
     async function fetchExamData() {
       try {
-        const record = await db.exams.get(examId);
+        const activeTenantId = getActiveTenantId();
+        const record = await getTenantExam(activeTenantId, examId);
         if (record) {
           setExam(record);
           setTimeLeft((record.durationMinutes || 30) * 60);
@@ -118,7 +120,7 @@ export default function TakeExamPage() {
           }
 
           const processedQuestions = shuffleExamData(rawQuestions, record.subjects, 13, {
-            seedKey: examId || 'online-exam',
+            seedKey: `${activeTenantId}:${examId || 'online-exam'}`,
             shuffleOptions: false,
             deterministic: true,
           });

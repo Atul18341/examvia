@@ -1,5 +1,6 @@
 // src/app/api/exams/generate-questions/route.ts
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import jwt from 'jsonwebtoken';
 import {
   normalizeAnswerKeysMap,
   type OptionLetter,
@@ -8,7 +9,63 @@ import {
 
 const OPTION_KEYS: OptionLetter[] = ['A', 'B', 'C', 'D'];
 
-export async function POST(req: Request) {
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET && process.env.NODE_ENV === 'production') {
+  throw new Error('FATAL: JWT_SECRET environment variable is missing in production.');
+}
+const effectiveSecret = JWT_SECRET || 'your-super-secure-jwt-secret-key';
+
+interface AuthJwtPayload {
+  userId?: string;
+  id?: string | number;
+  email?: string;
+  role?: string;
+  tenantId?: string;
+  tenant_id?: string;
+}
+
+function verifyTenantRequest(
+  req: NextRequest
+): { userId: string; tenantId: string; role: string } | null {
+  const cookieToken = req.cookies.get('examvia_token')?.value;
+  const authHeader = req.headers.get('authorization');
+  const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
+  const token = cookieToken || bearerToken;
+
+  if (!token) return null;
+
+  try {
+    const decoded = jwt.verify(token, effectiveSecret) as AuthJwtPayload;
+    const resolvedUserId = decoded.userId ?? decoded.id;
+    const resolvedTenantId = String(decoded.tenantId ?? decoded.tenant_id ?? '').trim();
+
+    if (
+      !resolvedUserId ||
+      !resolvedTenantId ||
+      !['coordinator', 'admin', 'owner', 'teacher'].includes(String(decoded.role || ''))
+    ) {
+      return null;
+    }
+
+    return {
+      userId: String(resolvedUserId),
+      tenantId: resolvedTenantId,
+      role: String(decoded.role),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function POST(req: NextRequest) {
+  const authUser = verifyTenantRequest(req);
+  if (!authUser) {
+    return NextResponse.json(
+      { error: 'Unauthorized: Valid coaching tenant session required.' },
+      { status: 401 }
+    );
+  }
+
   try {
     const body = await req.json();
     const topic = String(body?.topic || '').trim();
@@ -149,6 +206,7 @@ export async function POST(req: Request) {
     const answerKey = normalizedKeys.SET_A;
 
     return NextResponse.json({
+      tenantId: authUser.tenantId,
       model,
       includeExplanations,
       questions,

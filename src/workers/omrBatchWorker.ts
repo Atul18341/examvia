@@ -6,6 +6,7 @@ export interface WorkerRequest {
   organizerName: string;
   examTitle: string;
   sheetCount: number;
+  tenantId?: string;
 }
 
 export type WorkerResponse =
@@ -13,10 +14,19 @@ export type WorkerResponse =
   | { type: 'DONE'; pdfBuffer: ArrayBuffer }
   | { type: 'ERROR'; message: string };
 
+function sanitizeTenantTag(tenantId?: string): string {
+  if (!tenantId) return '';
+  return tenantId
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 6);
+}
+
 function generateSerialNumber(
   organizerName: string,
   examTitle: string,
-  sequenceNum: number
+  sequenceNum: number,
+  tenantId?: string
 ): string {
   const orgInitials = organizerName
     .split(/\s+/)
@@ -32,12 +42,15 @@ function generateSerialNumber(
 
   const year = new Date().getFullYear();
   const seq = String(sequenceNum).padStart(4, '0');
+  const tenantTag = sanitizeTenantTag(tenantId);
 
-  return `${orgInitials}${examInitials}${year}${seq}`;
+  return tenantTag
+    ? `${tenantTag}-${orgInitials}${examInitials}${year}${seq}`
+    : `${orgInitials}${examInitials}${year}${seq}`;
 }
 
 self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
-  const { templatePdfBuffer, organizerName, examTitle, sheetCount } = event.data;
+  const { templatePdfBuffer, organizerName, examTitle, sheetCount, tenantId } = event.data;
 
   try {
     const templateDoc = await PDFDocument.load(templatePdfBuffer);
@@ -57,7 +70,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     for (let i = 0; i < sheetCount; i++) {
       const page = copiedPages[i];
-      const serial = generateSerialNumber(organizerName, examTitle, i + 1);
+      const serial = generateSerialNumber(organizerName, examTitle, i + 1, tenantId);
       const textWidth = boldFont.widthOfTextAtSize(serial, fontSize);
 
       page.drawText(serial, {
@@ -88,7 +101,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     ) as ArrayBuffer;
 
     const doneMsg: WorkerResponse = { type: 'DONE', pdfBuffer: arrayBuffer };
-self.postMessage(doneMsg, { transfer: [arrayBuffer] });
+    self.postMessage(doneMsg, { transfer: [arrayBuffer] });
   } catch (err) {
     const errorMsg: WorkerResponse = {
       type: 'ERROR',

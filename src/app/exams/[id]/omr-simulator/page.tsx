@@ -3,7 +3,8 @@
 
 import React, { useEffect, useState } from 'react';
 import { useParams, useSearchParams } from 'next/navigation';
-import { db, LocalExam } from '@/lib/db';
+import { getTenantExam, LocalExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import OMRSimulator from '@/components/OMRSimulator';
 
 export default function OMRSimulatorRoutePage() {
@@ -22,7 +23,8 @@ export default function OMRSimulatorRoutePage() {
     async function loadExam() {
       setLoading(true);
       try {
-        const record = await db.exams.get(examId);
+        const activeTenantId = getActiveTenantId();
+        const record = await getTenantExam(activeTenantId, examId);
         if (active) {
           setExam(record ?? null);
         }
@@ -58,7 +60,8 @@ export default function OMRSimulatorRoutePage() {
       <main style={routeStyles.centered}>
         <h1 style={routeStyles.title}>Exam Not Found</h1>
         <p style={routeStyles.muted}>
-          No local exam record found for ID: <strong>{examId}</strong>
+          No local exam record found for ID: <strong>{examId}</strong> in your active coaching
+          workspace.
         </p>
       </main>
     );
@@ -76,21 +79,21 @@ const routeStyles: Record<string, React.CSSProperties> = {
     justifyContent: 'center',
     padding: '24px',
     fontFamily: 'system-ui, -apple-system, sans-serif',
-    textAlign: 'center'
+    textAlign: 'center',
   },
   statusText: {
     fontSize: '14px',
     fontWeight: 600,
-    color: '#475569'
+    color: '#475569',
   },
   title: {
     fontSize: '20px',
     fontWeight: 700,
     color: '#0f172a',
-    marginBottom: '6px'
+    marginBottom: '6px',
   },
   muted: {
     fontSize: '14px',
-    color: '#64748b'
-  }
+    color: '#64748b',
+  },
 };

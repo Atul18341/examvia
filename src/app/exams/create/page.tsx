@@ -2,11 +2,23 @@
 import { useState } from 'react';
 import { FileText, PlusCircle, Settings2, Laptop, FileSpreadsheet, Trash2, Clock, Percent } from 'lucide-react';
 import { db, LocalExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 
 interface SubjectSection {
   name: string;
   questionsCount: number;
   cutoff: number;
+}
+
+function generateExamId(): string {
+  const now = new Date();
+  const yy = String(now.getFullYear()).slice(-2);
+  const mm = String(now.getMonth() + 1).padStart(2, '0');
+  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // Excludes 0, O, 1, I
+  const bytes = new Uint8Array(4);
+  crypto.getRandomValues(bytes);
+  const suffix = Array.from(bytes, (b) => chars[b % chars.length]).join('');
+  return `EXAM-${yy}${mm}-${suffix}`; // e.g., EXAM-2612-K9P4
 }
 
 export default function CreateExamForm() {
@@ -46,37 +58,28 @@ export default function CreateExamForm() {
     setSubjects(updated);
   };
 
-  // --- Store Data into IndexedDB via Dexie with syncStatus set to pending ---
+  // --- Store Data into IndexedDB via Dexie scoped to the active tenant ---
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLoading(true);
-function generateExamId(): string {
-  const now = new Date();
-  const yy = String(now.getFullYear()).slice(-2);
-  const mm = String(now.getMonth() + 1).padStart(2, '0');
-  const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // Excludes 0, O, 1, I
-  const bytes = new Uint8Array(4);
-  crypto.getRandomValues(bytes);
-  const suffix = Array.from(bytes, (b) => chars[b % chars.length]).join('');
-  return `EXAM-${yy}${mm}-${suffix}`; // e.g., EXAM-2611-K9P4
-}
+
     try {
+      const tenantId = getActiveTenantId();
       const examId = generateExamId();
-      
+
       const newExamRecord: LocalExam = {
         id: examId,
+        tenantId,
         ...formData,
         subjects,
         totalQuestions,
         createdAt: new Date().toISOString(),
-        syncStatus: 'pending', // Explicitly marked as pending for bulk synchronization engine
-      };
+        syncStatus: 'pending',
+      } as LocalExam;
 
-      // Save locally to IndexedDB
       await db.exams.add(newExamRecord);
 
       alert(`Exam successfully saved offline to IndexedDB! ID: ${examId}`);
-      
       window.location.href = `/dashboard`;
     } catch (error) {
       console.error('Failed to save exam locally:', error);

@@ -1,23 +1,34 @@
 // components/CameraCapture.tsx
 'use client';
 import { useState, useRef, useEffect } from 'react';
-import { db } from '@/lib/db';
+import { db, getTenantExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import { Camera, CheckCircle2, AlertTriangle, Edit3, Save, RotateCcw, X } from 'lucide-react';
 import { processOmrImage, QuestionAnalysis } from '../lib/omrScanner';
 
-export default function CameraCapture({ examId, onClose }: { examId: string; onClose?: () => void }) {
+export default function CameraCapture({
+  examId,
+  tenantId,
+  onClose,
+}: {
+  examId: string;
+  tenantId?: string;
+  onClose?: () => void;
+}) {
+  const activeTenantId = getActiveTenantId(tenantId);
+
   const [loading, setLoading] = useState(false);
   const [reviewData, setReviewData] = useState<{
     studentRoll: string;
     analysis: QuestionAnalysis[];
     overallConfidence: number;
   } | null>(null);
-  
+
   const [isEditing, setIsEditing] = useState(false);
   const [editableAnswers, setEditableAnswers] = useState<Record<number, string>>({});
   const [studentRollInput, setStudentRollInput] = useState('');
   const [savedSuccess, setSavedSuccess] = useState(false);
-  
+
   const [isStreaming, setIsStreaming] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -51,12 +62,16 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
       }
       setIsStreaming(true);
     } catch (err) {
-      console.error("Failed to access live camera stream:", err);
-      alert("Camera permission denied or unavailable.");
+      console.error('Failed to access live camera stream:', err);
+      alert('Camera permission denied or unavailable.');
     }
   };
 
-  const handleImageSourceProcessing = async (source: HTMLImageElement | HTMLVideoElement, width: number, height: number) => {
+  const handleImageSourceProcessing = async (
+    source: HTMLImageElement | HTMLVideoElement,
+    width: number,
+    height: number
+  ) => {
     setLoading(true);
     setSavedSuccess(false);
     try {
@@ -66,11 +81,11 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
       setReviewData({
         studentRoll: result.studentRoll,
         analysis: result.analysis,
-        overallConfidence: result.overallConfidence
+        overallConfidence: result.overallConfidence,
       });
-      stopCameraStream(); // Pause or stop stream during review
+      stopCameraStream();
     } catch (err) {
-      console.error("CV Processing error:", err);
+      console.error('CV Processing error:', err);
     } finally {
       setLoading(false);
     }
@@ -83,45 +98,55 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
   };
 
   const handleAnswerChange = (qNum: number, option: string) => {
-    setEditableAnswers(prev => ({ ...prev, [qNum]: option }));
+    setEditableAnswers((prev) => ({ ...prev, [qNum]: option }));
   };
 
   const handleSaveToDatabase = async () => {
     if (!reviewData) return;
 
     try {
+      if (examId) {
+        const ownedExam = await getTenantExam(activeTenantId, examId);
+        if (!ownedExam) {
+          alert('Exam does not belong to your active coaching workspace.');
+          return;
+        }
+      }
+
       const finalAnswersMap: Record<string, string> = {};
       Object.entries(editableAnswers).forEach(([q, ans]) => {
         finalAnswersMap[q] = ans;
       });
 
       await db.scans.add({
+        tenantId: activeTenantId,
         examId,
         studentRoll: studentRollInput,
         answers: finalAnswersMap,
         confidenceScore: reviewData.overallConfidence,
         timestamp: Date.now(),
-        synced: false
-      });
+        synced: false,
+      } as any);
 
       setSavedSuccess(true);
       setIsEditing(false);
     } catch (error) {
-      console.error("Failed to commit scan record to IndexedDB:", error);
+      console.error('Failed to commit scan record to IndexedDB:', error);
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950 flex flex-col text-slate-100 overflow-hidden">
-      
       {/* FULL-SCREEN TOP HEADER BAR */}
       <div className="absolute top-0 left-0 right-0 p-4 bg-gradient-to-b from-black/80 to-transparent flex justify-between items-center z-20">
         <div>
           <h2 className="text-sm font-bold tracking-tight">OMR Full-Screen Scanner</h2>
-          <p className="text-[10px] text-slate-300 font-mono">Exam ID: {examId}</p>
+          <p className="text-[10px] text-slate-300 font-mono">
+            Exam ID: {examId} • Tenant: {activeTenantId}
+          </p>
         </div>
         {onClose && (
-          <button 
+          <button
             onClick={onClose}
             className="p-2 rounded-full bg-white/10 hover:bg-white/20 transition text-white"
             aria-label="Close Scanner"
@@ -136,7 +161,7 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
         {!reviewData ? (
           <div className="absolute inset-0 w-full h-full bg-black flex items-center justify-center">
             <video ref={videoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
-            
+
             {!isStreaming && (
               <button
                 onClick={startCameraStream}
@@ -165,21 +190,26 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
           /* FULL-SCREEN REVIEW & AUDIT OVERLAY */
           <div className="absolute inset-0 bg-slate-900 p-4 sm:p-8 flex flex-col justify-center items-center overflow-y-auto">
             <div className="max-w-xl w-full bg-slate-900 border border-slate-800 rounded-3xl p-6 space-y-6 shadow-2xl my-auto">
-              
               <div className="flex justify-between items-center border-b border-slate-800 pb-4">
                 <div>
-                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">Identified Roll</span>
-                  <input 
-                    type="text" 
-                    value={studentRollInput} 
+                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">
+                    Identified Roll
+                  </span>
+                  <input
+                    type="text"
+                    value={studentRollInput}
                     onChange={(e) => setStudentRollInput(e.target.value)}
                     disabled={!isEditing}
                     className="font-mono font-bold text-white text-lg bg-transparent border-b border-transparent focus:border-indigo-500 focus:outline-none"
                   />
                 </div>
                 <div className="text-right">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">CV Confidence</span>
-                  <span className="text-sm font-mono font-bold text-emerald-400">{reviewData.overallConfidence}%</span>
+                  <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider block">
+                    CV Confidence
+                  </span>
+                  <span className="text-sm font-mono font-bold text-emerald-400">
+                    {reviewData.overallConfidence}%
+                  </span>
                 </div>
               </div>
 
@@ -199,9 +229,14 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
                   const matchesKey = currentVal === item.correctAnswer;
 
                   return (
-                    <div key={item.questionNumber} className="flex items-center justify-between bg-slate-800/60 p-3 rounded-xl border border-slate-700/50 text-xs">
+                    <div
+                      key={item.questionNumber}
+                      className="flex items-center justify-between bg-slate-800/60 p-3 rounded-xl border border-slate-700/50 text-xs"
+                    >
                       <div className="flex items-center gap-2.5">
-                        <span className="font-mono font-bold text-slate-400 w-8">Q{item.questionNumber}</span>
+                        <span className="font-mono font-bold text-slate-400 w-8">
+                          Q{item.questionNumber}
+                        </span>
                         {matchesKey ? (
                           <CheckCircle2 size={16} className="text-emerald-400" />
                         ) : (
@@ -210,15 +245,19 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
                       </div>
 
                       <div className="flex items-center gap-4">
-                        <span className="text-[10px] text-slate-400 font-mono">Conf: {item.confidence}%</span>
+                        <span className="text-[10px] text-slate-400 font-mono">
+                          Conf: {item.confidence}%
+                        </span>
                         {isEditing ? (
                           <div className="flex gap-1.5">
-                            {['A', 'B', 'C', 'D'].map(opt => (
+                            {['A', 'B', 'C', 'D'].map((opt) => (
                               <button
                                 key={opt}
                                 onClick={() => handleAnswerChange(item.questionNumber, opt)}
                                 className={`w-7 h-7 rounded-lg font-bold text-xs transition ${
-                                  currentVal === opt ? 'bg-indigo-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
+                                  currentVal === opt
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
                                 }`}
                               >
                                 {opt}
@@ -226,9 +265,13 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
                             ))}
                           </div>
                         ) : (
-                          <span className={`px-2.5 py-1 rounded-lg font-mono font-bold text-xs ${
-                            matchesKey ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
-                          }`}>
+                          <span
+                            className={`px-2.5 py-1 rounded-lg font-mono font-bold text-xs ${
+                              matchesKey
+                                ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                                : 'bg-amber-500/10 text-amber-400 border border-amber-500/20'
+                            }`}
+                          >
                             {currentVal}
                           </span>
                         )}
@@ -245,7 +288,10 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
               ) : (
                 <div className="flex gap-3 pt-2">
                   <button
-                    onClick={() => { setReviewData(null); startCameraStream(); }}
+                    onClick={() => {
+                      setReviewData(null);
+                      startCameraStream();
+                    }}
                     className="flex-1 py-3 px-4 bg-slate-800 hover:bg-slate-700 text-slate-200 font-medium rounded-xl transition text-xs flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <RotateCcw size={14} /> Scan Another
@@ -254,7 +300,7 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
                     onClick={handleSaveToDatabase}
                     className="flex-1 py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-xl transition text-xs flex items-center justify-center gap-2 shadow-lg cursor-pointer"
                   >
-                    <Save size={14} /> Confirm & Save
+                    <Save size={14} /> Confirm &amp; Save
                   </button>
                 </div>
               )}
@@ -265,11 +311,12 @@ export default function CameraCapture({ examId, onClose }: { examId: string; onC
         {loading && (
           <div className="absolute inset-0 bg-black/80 backdrop-blur-sm z-30 flex flex-col items-center justify-center space-y-3">
             <div className="w-8 h-8 border-4 border-indigo-500 border-t-transparent rounded-full animate-spin" />
-            <p className="text-indigo-400 font-medium text-xs tracking-wider uppercase">Running pixel grid threshold analysis...</p>
+            <p className="text-indigo-400 font-medium text-xs tracking-wider uppercase">
+              Running pixel grid threshold analysis...
+            </p>
           </div>
         )}
       </div>
-
     </div>
   );
 }

@@ -2,7 +2,8 @@
 'use client';
 
 import React, { useRef, useState, useEffect, useCallback, useMemo } from 'react';
-import { db, type StudentRecord as DbStudentRecord } from '@/lib/db';
+import { db, getTenantExam, type StudentRecord as DbStudentRecord } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import {
   CORNER_ORDER,
   DEFAULT_BOOKLET_ROI,
@@ -59,15 +60,22 @@ export type {
   PresentStudentOption,
 } from './omr-scanner/types';
 
+type TenantOMRScannerProps = OMRScannerProps & {
+  tenantId?: string;
+};
+
 export default function OMRScanner({
   examId,
+  tenantId,
   defaultTotalQuestions = 100,
   answerKey,
   students: externalStudents,
   onScanComplete,
   onResultCalculated,
   onStudentMapped,
-}: OMRScannerProps) {
+}: TenantOMRScannerProps) {
+  const activeTenantId = useMemo(() => getActiveTenantId(tenantId), [tenantId]);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const captureCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -133,17 +141,21 @@ export default function OMRScanner({
     }
 
     try {
+      const ownedExam = examId ? await getTenantExam(activeTenantId, examId) : null;
       const records = examId
         ? await db.studentRecords.where('examId').equals(examId).toArray()
         : await db.studentRecords.toArray();
-      const extended = records as PresentStudentOption[];
+      const tenantRecords = records.filter((r: any) =>
+        r?.tenantId ? r.tenantId === activeTenantId : Boolean(ownedExam)
+      );
+      const extended = tenantRecords as PresentStudentOption[];
       setPresentStudents(
         extended.filter((s) => s.attendance === 'present' || Boolean(s.checkedIn))
       );
     } catch (err) {
       console.error('Failed to load present students for result mapping:', err);
     }
-  }, [examId, externalStudents]);
+  }, [examId, activeTenantId, externalStudents]);
 
   useEffect(() => {
     loadPresentStudents();
@@ -161,7 +173,7 @@ export default function OMRScanner({
       if (!examId) return;
 
       try {
-        const record: any = await db.exams.get(examId);
+        const record: any = await getTenantExam(activeTenantId, examId);
         if (isCancelled || !record) return;
 
         const dbTitle =
@@ -210,7 +222,7 @@ export default function OMRScanner({
     return () => {
       isCancelled = true;
     };
-  }, [examId, defaultTotalQuestions, activeBookletSet, answerKey]);
+  }, [examId, activeTenantId, defaultTotalQuestions, activeBookletSet, answerKey]);
 
   const startCamera = useCallback(async (mode: 'environment' | 'user') => {
     setCameraError(null);
@@ -639,8 +651,9 @@ export default function OMRScanner({
           ? activeBookletSet
           : selectedStudent.bookletSet;
 
-      const updatedStudent: PresentStudentOption = {
+      const updatedStudent: PresentStudentOption & { tenantId: string } = {
         ...selectedStudent,
+        tenantId: (selectedStudent as any).tenantId || activeTenantId,
         attendance: 'present',
         checkedIn: true,
         omrScanned: true,
@@ -661,7 +674,6 @@ export default function OMRScanner({
       );
       setPresentStudents(nextStudents);
 
-      // Clear selection without auto-filling or suggesting next unmapped student
       setSelectedStudentId('');
       setOmrSerialNo('');
 

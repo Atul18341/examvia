@@ -3,15 +3,14 @@
 
 import React, { useState, useEffect } from 'react';
 import { useParams, useRouter } from 'next/navigation';
-import { db } from '@/lib/db';
+import { getTenantExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import { 
   ShieldCheck, 
   ShieldAlert, 
   CheckCircle2, 
   XCircle, 
-  Clock, 
   BarChart3, 
-  AlertTriangle, 
   ArrowLeft, 
   Award,
   Activity,
@@ -44,7 +43,8 @@ export default function ExamResultPage() {
   useEffect(() => {
     async function fetchResultData() {
       try {
-        const record = await db.exams.get(examId);
+        const activeTenantId = getActiveTenantId();
+        const record = await getTenantExam(activeTenantId, examId);
         
         if (record) {
           setResultData({
@@ -61,21 +61,7 @@ export default function ExamResultPage() {
             ]
           });
         } else {
-          setResultData({
-            examTitle: 'Advanced Web Development & PWA Architecture',
-            totalQuestions: 10,
-            score: 7,
-            maxScore: 10,
-            percentage: 70,
-            integrityScore: 70,
-            status: 'Completed',
-            submittedAt: '10:45 AM',
-            infractionLogs: [
-              { timestamp: '00:02:15', reason: 'Candidate face temporarily not detected (5s)', penalty: 0 },
-              { timestamp: '00:11:40', reason: 'Focus lost from exam window (Tab switch)', penalty: 15 },
-              { timestamp: '00:18:22', reason: 'Exited full-screen mode', penalty: 15 }
-            ]
-          });
+          setResultData(null);
         }
       } catch (error) {
         console.error('Failed to load exam result analytics:', error);
@@ -102,7 +88,7 @@ export default function ExamResultPage() {
     return (
       <div className="flex flex-col justify-center items-center min-h-screen bg-slate-50 text-slate-900 gap-4">
         <h1 className="text-xl font-black">Report Not Found</h1>
-        <p className="text-xs text-slate-500">Could not retrieve analytics data for this session.</p>
+        <p className="text-xs text-slate-500">Could not retrieve analytics data for this session in your active coaching workspace.</p>
         <button
           onClick={() => router.push('/dashboard')}
           className="px-6 py-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-2xl text-xs font-black uppercase tracking-wider transition shadow-lg cursor-pointer"

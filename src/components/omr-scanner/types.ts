@@ -49,6 +49,7 @@ export interface QuestionResponseResult {
 
 export interface CalculatedOMRResult {
   examId?: string;
+  tenantId?: string;
   bookletSet: BookletSetCode;
   totalQuestions: number;
   attempted: number;
@@ -69,6 +70,7 @@ export interface CalculatedOMRResult {
 
 export interface OMRScanPayload {
   examId?: string;
+  tenantId?: string;
   bookletSet: BookletSetCode;
   totalQuestions: number;
   responses: QuestionResponseResult[];
@@ -83,6 +85,7 @@ export interface OMRScanPayload {
 
 export interface PresentStudentOption
   extends Omit<DbStudentRecord, 'checkedIn' | 'bookletSet'> {
+  tenantId?: string;
   attendance?: 'present' | 'absent';
   checkedIn: boolean;
   bookletSet?: OptionLetter;
@@ -91,6 +94,7 @@ export interface PresentStudentOption
 
 export interface OMRScannerProps {
   examId?: string;
+  tenantId?: string;
   defaultTotalQuestions?: number;
   answerKey?: Record<number, OptionLetter>;
   students?: PresentStudentOption[];

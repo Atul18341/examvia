@@ -26,11 +26,18 @@ interface AuthJwtPayload {
   id?: string;
   email: string;
   role: string;
+  tenantId?: string;
+  tenant_id?: string;
 }
 
-function verifyCoordinatorRequest(
-  request: NextRequest
-): { userId: string; email: string; role: string } | null {
+interface VerifiedTenantSession {
+  userId: string;
+  email: string;
+  role: string;
+  tenantId: string;
+}
+
+function verifyCoordinatorRequest(request: NextRequest): VerifiedTenantSession | null {
   const cookieToken = request.cookies.get('examvia_token')?.value;
   const authHeader = request.headers.get('authorization');
   const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : undefined;
@@ -41,10 +48,22 @@ function verifyCoordinatorRequest(
   try {
     const decoded = jwt.verify(token, effectiveSecret) as AuthJwtPayload;
     const resolvedUserId = decoded.userId || decoded.id;
-    if (!resolvedUserId || !['coordinator', 'admin'].includes(decoded.role)) {
+    const resolvedTenantId = String(decoded.tenantId || decoded.tenant_id || '').trim();
+
+    if (
+      !resolvedUserId ||
+      !resolvedTenantId ||
+      !['coordinator', 'admin', 'owner', 'teacher'].includes(decoded.role)
+    ) {
       return null;
     }
-    return { userId: resolvedUserId, email: decoded.email, role: decoded.role };
+
+    return {
+      userId: String(resolvedUserId),
+      email: decoded.email,
+      role: decoded.role,
+      tenantId: resolvedTenantId,
+    };
   } catch {
     return null;
   }
@@ -54,7 +73,7 @@ export async function GET(request: NextRequest) {
   const authUser = verifyCoordinatorRequest(request);
   if (!authUser) {
     return NextResponse.json(
-      { success: false, error: 'Unauthorized: Valid coordinator session required.' },
+      { success: false, error: 'Unauthorized: Valid coordinator tenant session required.' },
       { status: 401 }
     );
   }
@@ -66,14 +85,41 @@ export async function GET(request: NextRequest) {
 
     client = await pool.connect();
 
+    const tenantResult = await client.query(
+      `SELECT id, name, address, footer_text, logo_url, logo_data_uri, logo_object_key, updated_at
+       FROM tenants
+       WHERE id = $1
+       LIMIT 1`,
+      [authUser.tenantId]
+    );
+
+    const tenantRow = tenantResult.rows[0];
+    const orgProfile = tenantRow
+      ? {
+          id: tenantRow.id,
+          tenantId: tenantRow.id,
+          organizerName: tenantRow.name ?? '',
+          address: tenantRow.address ?? '',
+          footerText:
+            tenantRow.footer_text ??
+            'Powered By Examvia Platform by LYSS Technology, Madhubani.',
+          logoUrl: tenantRow.logo_url ?? '',
+          logoDataUri: tenantRow.logo_data_uri ?? '',
+          objectKey: tenantRow.logo_object_key ?? '',
+          role: authUser.role,
+          updatedAt: tenantRow.updated_at ?? new Date().toISOString(),
+          syncStatus: 'synced' as const,
+        }
+      : null;
+
     const examsResult = examId
       ? await client.query(
-          'SELECT * FROM exams WHERE id = $1 AND user_id = $2',
-          [examId, authUser.userId]
+          'SELECT * FROM exams WHERE id = $1 AND tenant_id = $2',
+          [examId, authUser.tenantId]
         )
       : await client.query(
-          'SELECT * FROM exams WHERE user_id = $1 ORDER BY created_at DESC',
-          [authUser.userId]
+          'SELECT * FROM exams WHERE tenant_id = $1 ORDER BY created_at DESC',
+          [authUser.tenantId]
         );
 
     const studentsResult = examId
@@ -81,19 +127,20 @@ export async function GET(request: NextRequest) {
           `SELECT sr.*
            FROM student_records sr
            INNER JOIN exams e ON sr.exam_id = e.id
-           WHERE sr.exam_id = $1 AND e.user_id = $2`,
-          [examId, authUser.userId]
+           WHERE sr.exam_id = $1 AND e.tenant_id = $2`,
+          [examId, authUser.tenantId]
         )
       : await client.query(
           `SELECT sr.*
            FROM student_records sr
            INNER JOIN exams e ON sr.exam_id = e.id
-           WHERE e.user_id = $1`,
-          [authUser.userId]
+           WHERE e.tenant_id = $1`,
+          [authUser.tenantId]
         );
 
     const exams = examsResult.rows.map((row) => ({
       id: row.id,
+      tenantId: row.tenant_id ?? authUser.tenantId,
       examTitle: row.exam_title,
       examMode: row.exam_mode,
       durationMinutes: row.duration_minutes,
@@ -118,6 +165,7 @@ export async function GET(request: NextRequest) {
 
       return {
         id: row.id,
+        tenantId: row.tenant_id ?? authUser.tenantId,
         examId: row.exam_id,
         name: row.name,
         rollNo: row.roll_no,
@@ -136,7 +184,13 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    return NextResponse.json({ success: true, exams, studentRecords });
+    return NextResponse.json({
+      success: true,
+      tenantId: authUser.tenantId,
+      orgProfile,
+      exams,
+      studentRecords,
+    });
   } catch (error: any) {
     console.error('PostgreSQL Examvia pull failed:', error);
     return NextResponse.json(
@@ -152,7 +206,7 @@ export async function POST(request: NextRequest) {
   const authUser = verifyCoordinatorRequest(request);
   if (!authUser) {
     return NextResponse.json(
-      { success: false, error: 'Unauthorized: Valid coordinator session required.' },
+      { success: false, error: 'Unauthorized: Valid coordinator tenant session required.' },
       { status: 401 }
     );
   }
@@ -160,34 +214,70 @@ export async function POST(request: NextRequest) {
   let client: PoolClient | null = null;
   try {
     client = await pool.connect();
-    const { exams, studentRecords } = await request.json();
+    const { orgProfile, exams, studentRecords } = await request.json();
 
     await client.query('BEGIN');
 
     let processedCount = 0;
 
+    // 1. Optional tenant branding / institute profile upsert (admin/owner only)
+    if (orgProfile && typeof orgProfile === 'object') {
+      if (!['admin', 'owner'].includes(authUser.role.toLowerCase())) {
+        throw new Error(
+          'Forbidden: Only coaching owners or admins can update institute profile branding.'
+        );
+      }
+
+      const organizerName = String(orgProfile.organizerName || '').trim();
+      const address = String(orgProfile.address || '').trim();
+      const footerText = String(orgProfile.footerText || '').trim();
+      const logoUrl = String(orgProfile.logoUrl || '').trim();
+      const objectKey = String(orgProfile.objectKey || '').trim();
+      const rawLogoDataUri = String(orgProfile.logoDataUri || '').trim();
+      const logoDataUri =
+        rawLogoDataUri.startsWith('data:image/') && rawLogoDataUri.length < 400_000
+          ? rawLogoDataUri
+          : null;
+
+      if (organizerName) {
+        const profileRes = await client.query(
+          `UPDATE tenants
+           SET name = $2,
+               address = $3,
+               footer_text = $4,
+               logo_url = COALESCE(NULLIF($5, ''), logo_url),
+               logo_data_uri = COALESCE($6, logo_data_uri),
+               logo_object_key = COALESCE(NULLIF($7, ''), logo_object_key),
+               updated_at = NOW()
+           WHERE id = $1`,
+          [authUser.tenantId, organizerName, address, footerText, logoUrl, logoDataUri, objectKey]
+        );
+        processedCount += profileRes.rowCount ?? 1;
+      }
+    }
+
     if (Array.isArray(exams) && exams.length > 0) {
       const examIds = exams.map((e) => e.id).filter(Boolean);
       const foreignExamCheck = await client.query(
-        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND user_id <> $2 LIMIT 1',
-        [examIds, authUser.userId]
+        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND tenant_id <> $2 LIMIT 1',
+        [examIds, authUser.tenantId]
       );
       if (foreignExamCheck.rows.length > 0) {
         throw new Error(
-          `Forbidden: Exam ID "${foreignExamCheck.rows[0].id}" belongs to another coordinator.`
+          `Forbidden: Exam ID "${foreignExamCheck.rows[0].id}" belongs to another coaching tenant.`
         );
       }
 
       const examQuery = `
         INSERT INTO exams (
-          id, user_id, exam_title, exam_mode, duration_minutes, total_questions,
+          id, tenant_id, user_id, exam_title, exam_mode, duration_minutes, total_questions,
           passing_marks, enable_negative_marking, negative_mark_value, enable_sets,
           instructions, subjects, question_paper, answer_key
         )
         SELECT * FROM UNNEST(
-          $1::text[], $2::text[], $3::text[], $4::text[], $5::int[], $6::int[],
-          $7::int[], $8::boolean[], $9::numeric[], $10::boolean[],
-          $11::text[], $12::jsonb[], $13::jsonb[], $14::jsonb[]
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::int[], $7::int[],
+          $8::int[], $9::boolean[], $10::numeric[], $11::boolean[],
+          $12::text[], $13::jsonb[], $14::jsonb[], $15::jsonb[]
         )
         ON CONFLICT (id) DO UPDATE SET
           exam_title = EXCLUDED.exam_title,
@@ -211,12 +301,13 @@ export async function POST(request: NextRequest) {
             WHEN EXCLUDED.answer_key <> '{}'::jsonb THEN EXCLUDED.answer_key
             ELSE exams.answer_key
           END
-        WHERE exams.user_id = EXCLUDED.user_id;
+        WHERE exams.tenant_id = EXCLUDED.tenant_id;
       `;
 
       const res = await client.query(examQuery, [
         exams.map((e) => e.id),
-        exams.map(() => authUser.userId),
+        exams.map(() => authUser.tenantId),
+        exams.map((e) => e.userId ?? authUser.userId),
         exams.map((e) => e.examTitle),
         exams.map((e) => e.examMode),
         exams.map((e) => e.durationMinutes),
@@ -242,19 +333,18 @@ export async function POST(request: NextRequest) {
       );
 
       const ownedExamsRes = await client.query(
-        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND user_id = $2',
-        [referencedExamIds, authUser.userId]
+        'SELECT id FROM exams WHERE id = ANY($1::text[]) AND tenant_id = $2',
+        [referencedExamIds, authUser.tenantId]
       );
       const ownedExamSet = new Set<string>(ownedExamsRes.rows.map((r) => r.id));
 
       const unownedExamId = referencedExamIds.find((id) => !ownedExamSet.has(id));
       if (unownedExamId) {
         throw new Error(
-          `Forbidden: Cannot attach student record to unowned exam "${unownedExamId}".`
+          `Forbidden: Cannot attach student record to exam "${unownedExamId}" outside your tenant.`
         );
       }
 
-      // Deduplicate within the same batch by (examId, rollNo), keeping the latest entry
       const dedupedMap = new Map<string, any>();
       for (const student of studentRecords) {
         const cleanRoll = String(student.rollNo || '').trim();
@@ -316,9 +406,15 @@ export async function POST(request: NextRequest) {
           batch.map((s) => s.submittedAt ?? null),
           batch.map((s) => Boolean(s.omrScanned)),
           batch.map((s) => s.omrImageUrl ?? null),
-          batch.map((s) => (s.marksScored !== undefined && s.marksScored !== null ? Number(s.marksScored) : null)),
-          batch.map((s) => (s.maxMarks !== undefined && s.maxMarks !== null ? Number(s.maxMarks) : null)),
-          batch.map((s) => (s.passed !== undefined && s.passed !== null ? Boolean(s.passed) : null)),
+          batch.map((s) =>
+            s.marksScored !== undefined && s.marksScored !== null ? Number(s.marksScored) : null
+          ),
+          batch.map((s) =>
+            s.maxMarks !== undefined && s.maxMarks !== null ? Number(s.maxMarks) : null
+          ),
+          batch.map((s) =>
+            s.passed !== undefined && s.passed !== null ? Boolean(s.passed) : null
+          ),
         ]);
 
         processedCount += res.rowCount ?? batch.length;
@@ -329,6 +425,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       success: true,
+      tenantId: authUser.tenantId,
       counts: { total: processedCount },
     });
   } catch (error: any) {

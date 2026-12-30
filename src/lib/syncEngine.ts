@@ -1,7 +1,23 @@
 // lib/syncEngine.ts
 import { db, LocalExam, StudentRecord, type AnswerKeysBySet, type BookletSetCode } from './db';
+import { getActiveTenantId } from './tenant';
 
 const BOOKLET_SETS: BookletSetCode[] = ['A', 'B', 'C', 'D'];
+const ORG_PROFILE_STORAGE_KEY = 'examvia_org_profile';
+
+export interface SyncOrgProfile {
+  id: string;
+  tenantId: string;
+  organizerName: string;
+  address?: string;
+  footerText?: string;
+  logoUrl?: string;
+  logoDataUri?: string;
+  objectKey?: string;
+  role?: string;
+  updatedAt?: string;
+  syncStatus?: 'pending' | 'synced';
+}
 
 function normalizeAnswerKeysBySet(
   raw?: AnswerKeysBySet | null
@@ -98,12 +114,86 @@ export class ExamviaSyncEngine {
     }
   }
 
+  /**
+   * Call immediately after successful login/signup (once `setActiveTenantId(tenantId)` is set)
+   * to hydrate the tenant's institute profile, exams, and student records from PostgreSQL.
+   */
+  public async syncOnLogin(tenantId?: string): Promise<SyncResult> {
+    if (typeof window === 'undefined') {
+      return { success: false, error: 'Window unavailable.' };
+    }
+    const activeTenantId = getActiveTenantId(tenantId);
+    this.init();
+    return this.syncPendingData({
+      tenantId: activeTenantId,
+      pullAfterPush: true,
+    });
+  }
+
+  private getOrgProfileTable(): any | null {
+    const dbAny = db as unknown as Record<string, any>;
+    return dbAny?.orgProfile || null;
+  }
+
+  private async readLocalPendingOrgProfile(
+    activeTenantId: string
+  ): Promise<SyncOrgProfile | null> {
+    const table = this.getOrgProfileTable();
+    if (table?.get) {
+      try {
+        const row = await table.get(activeTenantId);
+        if (row && row.syncStatus !== 'synced') {
+          return { ...row, tenantId: activeTenantId };
+        }
+      } catch {}
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        const raw = window.localStorage.getItem(ORG_PROFILE_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (
+            parsed &&
+            parsed.tenantId === activeTenantId &&
+            parsed.syncStatus === 'pending' &&
+            parsed.organizerName
+          ) {
+            return parsed as SyncOrgProfile;
+          }
+        }
+      } catch {}
+    }
+
+    return null;
+  }
+
+  private async persistSyncedOrgProfile(profile: SyncOrgProfile) {
+    const cleanProfile: SyncOrgProfile = {
+      ...profile,
+      id: profile.tenantId,
+      syncStatus: 'synced',
+    };
+
+    const table = this.getOrgProfileTable();
+    if (table?.put) {
+      try {
+        await table.put(cleanProfile);
+      } catch {}
+    }
+
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem(ORG_PROFILE_STORAGE_KEY, JSON.stringify(cleanProfile));
+      } catch {}
+    }
+  }
+
   private async uploadOmrBlobToR2(student: StudentRecord): Promise<string | null> {
     if (!(student.omrBlob instanceof Blob)) {
       return student.omrImageUrl || null;
     }
 
-    // Skip re-uploading if omrImageUrl is already a remote R2 URL
     if (
       student.omrImageUrl &&
       !student.omrImageUrl.startsWith('data:') &&
@@ -130,6 +220,7 @@ export class ExamviaSyncEngine {
     const presignRes = await fetch('/api/upload-omr', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
       body: JSON.stringify({
         examId: student.examId,
         studentId: student.id,
@@ -161,7 +252,6 @@ export class ExamviaSyncEngine {
       throw new Error(`R2 direct upload failed with status ${putRes.status}.`);
     }
 
-    // Persist the remote R2 URL and smaller blob locally so retries don't re-compress or re-upload
     if (student.id) {
       await db.studentRecords.update(student.id, {
         omrImageUrl: fileUrl,
@@ -173,6 +263,7 @@ export class ExamviaSyncEngine {
   }
 
   private async postPushChunk(payload: {
+    orgProfile?: SyncOrgProfile;
     exams: unknown[];
     studentRecords: unknown[];
   }): Promise<{ success: boolean; count: number; error?: string }> {
@@ -188,6 +279,7 @@ export class ExamviaSyncEngine {
       const response = await fetch('/api/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         signal: controller.signal,
         body: JSON.stringify(payload),
       });
@@ -210,7 +302,8 @@ export class ExamviaSyncEngine {
         };
       }
 
-      const totalItems = payload.exams.length + payload.studentRecords.length;
+      const totalItems =
+        (payload.orgProfile ? 1 : 0) + payload.exams.length + payload.studentRecords.length;
       return {
         success: true,
         count: result.counts?.total ?? totalItems,
@@ -233,7 +326,10 @@ export class ExamviaSyncEngine {
     }
   }
 
-  public async pullRemoteData(examId?: string): Promise<{
+  public async pullRemoteData(
+    examId?: string,
+    tenantId?: string
+  ): Promise<{
     success: boolean;
     pulledCount: number;
     error?: string;
@@ -241,6 +337,8 @@ export class ExamviaSyncEngine {
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       return { success: false, pulledCount: 0, error: 'Device is offline.' };
     }
+
+    const activeTenantId = getActiveTenantId(tenantId);
 
     const controller = new AbortController();
     let timedOut = false;
@@ -260,6 +358,7 @@ export class ExamviaSyncEngine {
       const response = await fetch(url, {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        credentials: 'include',
         signal: controller.signal,
       });
 
@@ -281,6 +380,8 @@ export class ExamviaSyncEngine {
         };
       }
 
+      const serverTenantId = String(data.tenantId || activeTenantId).trim();
+      const remoteProfile: SyncOrgProfile | null = data.orgProfile || null;
       const remoteExams: LocalExam[] = Array.isArray(data.exams) ? data.exams : [];
       const remoteStudents: StudentRecord[] = Array.isArray(data.studentRecords)
         ? data.studentRecords
@@ -288,15 +389,32 @@ export class ExamviaSyncEngine {
 
       let pulledCount = 0;
 
+      // Hydrate institute profile unless a newer local pending edit exists
+      if (remoteProfile) {
+        const pendingLocalProfile = await this.readLocalPendingOrgProfile(serverTenantId);
+        if (!pendingLocalProfile) {
+          await this.persistSyncedOrgProfile({
+            ...remoteProfile,
+            tenantId: serverTenantId,
+          });
+          pulledCount += 1;
+        }
+      }
+
       await db.transaction('rw', [db.exams, db.studentRecords], async () => {
-        const localExams = await db.exams.toArray();
+        const localExams = (await db.exams.toArray()).filter(
+          (e) => (e as any).tenantId === serverTenantId
+        );
         const localExamMap = new Map(localExams.map((e) => [e.id, e]));
+        const tenantExamIds = new Set(localExams.map((e) => e.id));
 
         const examsToUpsert: LocalExam[] = [];
         for (const remoteExam of remoteExams) {
           if (!remoteExam.id) continue;
-          const existingLocal = localExamMap.get(remoteExam.id);
+          const recordTenantId = String((remoteExam as any).tenantId || serverTenantId);
+          if (recordTenantId !== serverTenantId) continue;
 
+          const existingLocal = localExamMap.get(remoteExam.id);
           if (existingLocal && existingLocal.syncStatus !== 'synced') {
             continue;
           }
@@ -313,6 +431,7 @@ export class ExamviaSyncEngine {
           examsToUpsert.push({
             ...existingLocal,
             ...remoteExam,
+            tenantId: serverTenantId,
             questionPaper:
               remoteExam.questionPaper && remoteExam.questionPaper.length > 0
                 ? remoteExam.questionPaper
@@ -320,7 +439,9 @@ export class ExamviaSyncEngine {
             answerKey: mergedAnswerKey,
             answerKeysBySet: mergedAnswerKeysBySet,
             syncStatus: 'synced',
-          });
+          } as LocalExam);
+
+          tenantExamIds.add(remoteExam.id);
         }
 
         if (examsToUpsert.length > 0) {
@@ -328,7 +449,9 @@ export class ExamviaSyncEngine {
           pulledCount += examsToUpsert.length;
         }
 
-        const localStudents = await db.studentRecords.toArray();
+        const localStudents = (await db.studentRecords.toArray()).filter((s: any) =>
+          s?.tenantId ? s.tenantId === serverTenantId : tenantExamIds.has(s.examId)
+        );
         const localStudentById = new Map(localStudents.map((s) => [s.id, s]));
         const localStudentByRoll = new Map(
           localStudents.map((s) => [`${s.examId}::${String(s.rollNo).trim()}`, s])
@@ -337,6 +460,9 @@ export class ExamviaSyncEngine {
         const studentsToUpsert: StudentRecord[] = [];
         for (const remoteStudent of remoteStudents) {
           if (!remoteStudent.id) continue;
+          const recordTenantId = String((remoteStudent as any).tenantId || serverTenantId);
+          if (recordTenantId !== serverTenantId) continue;
+
           const rollKey = `${remoteStudent.examId}::${String(remoteStudent.rollNo).trim()}`;
           const existingLocal =
             localStudentById.get(remoteStudent.id) || localStudentByRoll.get(rollKey);
@@ -348,6 +474,7 @@ export class ExamviaSyncEngine {
           studentsToUpsert.push({
             ...existingLocal,
             ...remoteStudent,
+            tenantId: serverTenantId,
             id: existingLocal?.id || remoteStudent.id,
             omrScanned: Boolean(remoteStudent.omrScanned || existingLocal?.omrScanned),
             marksScored: remoteStudent.marksScored ?? existingLocal?.marksScored,
@@ -357,7 +484,7 @@ export class ExamviaSyncEngine {
             omrImageUrl: remoteStudent.omrImageUrl ?? existingLocal?.omrImageUrl,
             omrBlob: existingLocal?.omrBlob,
             syncStatus: 'synced',
-          });
+          } as StudentRecord);
         }
 
         if (studentsToUpsert.length > 0) {
@@ -385,8 +512,10 @@ export class ExamviaSyncEngine {
   public async syncPendingData(options?: {
     pullAfterPush?: boolean;
     examId?: string;
+    tenantId?: string;
   }): Promise<SyncResult> {
     const pullAfterPush = options?.pullAfterPush ?? true;
+    const activeTenantId = getActiveTenantId(options?.tenantId);
 
     if (
       this.isSyncing ||
@@ -402,21 +531,48 @@ export class ExamviaSyncEngine {
     try {
       if (!db.isOpen()) await db.open();
 
+      const pendingOrgProfile = await this.readLocalPendingOrgProfile(activeTenantId);
+
       const allExams = await db.exams.toArray();
-      const pendingExams = allExams.filter((e) => e.syncStatus !== 'synced');
+      const tenantExams = allExams.filter(
+        (e: any) => !e.tenantId || e.tenantId === activeTenantId
+      );
+      const tenantExamIds = new Set(tenantExams.map((e) => e.id));
+      const pendingExams = tenantExams.filter((e) => e.syncStatus !== 'synced');
 
       const allStudents = await db.studentRecords.toArray();
-      const pendingStudents = allStudents.filter((s) => s.syncStatus !== 'synced');
+      const tenantStudents = allStudents.filter((s: any) =>
+        s?.tenantId ? s.tenantId === activeTenantId : tenantExamIds.has(s.examId)
+      );
+      const pendingStudents = tenantStudents.filter((s) => s.syncStatus !== 'synced');
 
-      const totalPendingCount = pendingExams.length + pendingStudents.length;
+      const totalPendingCount =
+        (pendingOrgProfile ? 1 : 0) + pendingExams.length + pendingStudents.length;
       let pushedCount = 0;
       const uploadFailures: string[] = [];
 
       if (totalPendingCount > 0) {
+        if (pendingOrgProfile) {
+          const profilePush = await this.postPushChunk({
+            orgProfile: { ...pendingOrgProfile, tenantId: activeTenantId },
+            exams: [],
+            studentRecords: [],
+          });
+          if (!profilePush.success) {
+            return { success: false, error: profilePush.error };
+          }
+          await this.persistSyncedOrgProfile({
+            ...pendingOrgProfile,
+            tenantId: activeTenantId,
+          });
+          pushedCount += profilePush.count;
+        }
+
         const sanitizedExams = pendingExams.map((exam) => {
           const normalizedSets = normalizeAnswerKeysBySet(exam.answerKeysBySet);
           return {
             ...exam,
+            tenantId: activeTenantId,
             answerKeysBySet: normalizedSets,
             examSet: exam.enableSets ? 'A,B,C,D' : null,
             clientTimestamp: exam.createdAt || Date.now(),
@@ -435,7 +591,11 @@ export class ExamviaSyncEngine {
             for (const exam of pendingExams) {
               if (!exam.id) continue;
               const current = await db.exams.get(exam.id);
-              if (current && JSON.stringify(current) === JSON.stringify(exam)) {
+              if (
+                current &&
+                (!(current as any).tenantId || (current as any).tenantId === activeTenantId) &&
+                JSON.stringify(current) === JSON.stringify(exam)
+              ) {
                 await db.exams.update(exam.id, { syncStatus: 'synced' });
               }
             }
@@ -470,7 +630,6 @@ export class ExamviaSyncEngine {
                     if (student.id) {
                       uploadFailures.push(student.id);
                     }
-                    // Skip pushing this record to /api/sync so it stays 'pending' and retries later
                     return null;
                   }
                 }
@@ -482,6 +641,7 @@ export class ExamviaSyncEngine {
                 const { omrBlob, ...serializableStudent } = student;
                 return {
                   ...serializableStudent,
+                  tenantId: activeTenantId,
                   omrImageUrl: resolvedImageUrl,
                   clientTimestamp: Date.now(),
                 };
@@ -510,6 +670,7 @@ export class ExamviaSyncEngine {
                 const current = await db.studentRecords.get(id);
                 if (
                   current &&
+                  (!(current as any).tenantId || (current as any).tenantId === activeTenantId) &&
                   JSON.stringify({ ...current, omrBlob: undefined }) === snapshot
                 ) {
                   await db.studentRecords.update(id, { syncStatus: 'synced' });
@@ -532,7 +693,7 @@ export class ExamviaSyncEngine {
 
       let pulledCount = 0;
       if (pullAfterPush) {
-        const pullResult = await this.pullRemoteData(options?.examId);
+        const pullResult = await this.pullRemoteData(options?.examId, activeTenantId);
         if (!pullResult.success) {
           return {
             success: false,

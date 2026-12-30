@@ -11,6 +11,8 @@ if (!JWT_SECRET && process.env.NODE_ENV === 'production') {
 }
 const effectiveSecret = JWT_SECRET || 'your-super-secure-jwt-secret-key';
 
+const SESSION_TTL_SECONDS = 60 * 60 * 12; // 12 hours (matches JWT expiresIn)
+
 const globalForPg = global as unknown as { authPgPool?: Pool };
 const pool =
   globalForPg.authPgPool ||
@@ -23,11 +25,23 @@ if (process.env.NODE_ENV !== 'production') {
   globalForPg.authPgPool = pool;
 }
 
+function slugifyTenantId(rawName: string): string {
+  const base = rawName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 28);
+  const suffix = crypto.randomBytes(3).toString('hex');
+  return `tenant_${base || 'coaching'}_${suffix}`;
+}
+
 export async function POST(req: Request) {
+  let dbClient;
+
   try {
     const body = await req.json().catch(() => ({}));
     const rawEmail = body.email ?? body.identifier;
-    const { name, password, role } = body;
+    const { name, password, role, coachingName, organizationName, tenantId } = body;
 
     if (!name || !rawEmail || !password) {
       return NextResponse.json(
@@ -38,6 +52,8 @@ export async function POST(req: Request) {
 
     const cleanEmail = String(rawEmail).trim().toLowerCase();
     const cleanName = String(name).trim();
+    const requestedTenantId = typeof tenantId === 'string' ? tenantId.trim() : '';
+    const coachingTitle = String(coachingName ?? organizationName ?? '').trim();
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (!emailRegex.test(cleanEmail)) {
@@ -54,19 +70,7 @@ export async function POST(req: Request) {
       );
     }
 
-    const existingResult = await pool.query(
-      'SELECT id FROM users WHERE email = $1 LIMIT 1',
-      [cleanEmail]
-    );
-
-    if (existingResult.rows.length > 0) {
-      return NextResponse.json(
-        { success: false, message: 'User with this email already exists.' },
-        { status: 409 }
-      );
-    }
-
-    const allowedRoles = ['student', 'coordinator', 'admin'];
+    const allowedRoles = ['student', 'coordinator', 'teacher', 'admin'];
     const assignedRole = allowedRoles.includes(role) ? role : 'admin';
 
     let hashedPassword: string;
@@ -80,34 +84,92 @@ export async function POST(req: Request) {
       );
     }
 
-    const userId = crypto.randomUUID();
-    const insertResult = await pool.query(
-      `INSERT INTO users (id, name, email, password, role, created_at, updated_at)
-       VALUES ($1, $2, $3, $4, $5, NOW(), NOW())
-       RETURNING id, name, email, role`,
-      [userId, cleanName, cleanEmail, hashedPassword, assignedRole]
+    dbClient = await pool.connect();
+    await dbClient.query('BEGIN');
+
+    const existingResult = await dbClient.query(
+      'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1',
+      [cleanEmail]
     );
 
+    if (existingResult.rows.length > 0) {
+      await dbClient.query('ROLLBACK');
+      return NextResponse.json(
+        { success: false, message: 'User with this email already exists.' },
+        { status: 409 }
+      );
+    }
+
+    let resolvedTenantId = requestedTenantId;
+
+    if (resolvedTenantId) {
+      // If joining an existing coaching tenant, verify it exists (when tenants table is present)
+      const tenantCheck = await dbClient.query(
+        'SELECT id, is_active FROM tenants WHERE id = $1 LIMIT 1',
+        [resolvedTenantId]
+      );
+      if (tenantCheck.rows.length === 0) {
+        await dbClient.query('ROLLBACK');
+        return NextResponse.json(
+          { success: false, message: 'Specified coaching organization was not found.' },
+          { status: 404 }
+        );
+      }
+      if (tenantCheck.rows[0].is_active === false) {
+        await dbClient.query('ROLLBACK');
+        return NextResponse.json(
+          { success: false, message: 'Specified coaching organization is inactive.' },
+          { status: 403 }
+        );
+      }
+    } else {
+      // Create a new coaching tenant for self-serve institute signups
+      resolvedTenantId = slugifyTenantId(coachingTitle || cleanName);
+      const displayTenantName = coachingTitle || `${cleanName} Coaching`;
+
+      await dbClient.query(
+        `INSERT INTO tenants (id, name, plan, monthly_ai_quota, is_active)
+         VALUES ($1, $2, 'starter', 500, TRUE)
+         ON CONFLICT (id) DO NOTHING`,
+        [resolvedTenantId, displayTenantName]
+      );
+    }
+
+    const userId = crypto.randomUUID();
+    const insertResult = await dbClient.query(
+      `INSERT INTO users (id, tenant_id, name, email, password, role, created_at, updated_at)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
+       RETURNING id, tenant_id, name, email, role`,
+      [userId, resolvedTenantId, cleanName, cleanEmail, hashedPassword, assignedRole]
+    );
+
+    await dbClient.query('COMMIT');
+
     const newUser = insertResult.rows[0];
+    const tenantStr = String(newUser.tenant_id);
 
     const tokenPayload = {
       userId: newUser.id,
       id: newUser.id,
       email: newUser.email,
       role: newUser.role,
+      tenantId: tenantStr,
     };
 
-    const token = jwt.sign(tokenPayload, effectiveSecret, { expiresIn: '7d' });
+    const token = jwt.sign(tokenPayload, effectiveSecret, { expiresIn: '12h' });
 
     const response = NextResponse.json(
       {
         success: true,
         message: 'Account created successfully.',
+        expiresInSeconds: SESSION_TTL_SECONDS,
+        tenantId: tenantStr,
         user: {
           id: newUser.id,
           name: newUser.name,
           email: newUser.email,
           role: newUser.role,
+          tenantId: tenantStr,
         },
       },
       { status: 201 }
@@ -117,17 +179,24 @@ export async function POST(req: Request) {
     response.cookies.set('examvia_token', token, {
       httpOnly: true,
       secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax',
+      sameSite: 'strict',
       path: '/',
-      maxAge: 60 * 60 * 24 * 7, // 7 days
+      maxAge: SESSION_TTL_SECONDS,
     });
 
     return response;
   } catch (error: any) {
+    if (dbClient) {
+      try {
+        await dbClient.query('ROLLBACK');
+      } catch {}
+    }
     console.error('Signup route server error:', error?.message);
     return NextResponse.json(
       { success: false, message: 'Internal server error during registration.' },
       { status: 500 }
     );
+  } finally {
+    if (dbClient) dbClient.release();
   }
 }

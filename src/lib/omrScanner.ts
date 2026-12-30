@@ -1,4 +1,5 @@
 // lib/omrScanner.ts
+import { getActiveTenantId } from '@/lib/tenant';
 
 declare var cv: any;
 
@@ -11,6 +12,8 @@ export interface QuestionAnalysis {
 }
 
 export interface ScanResult {
+  tenantId: string;
+  examId?: string;
   studentRoll: string;
   detectedSet: string;
   analysis: QuestionAnalysis[];
@@ -18,33 +21,80 @@ export interface ScanResult {
   editableAnswers: Record<number, string>;
 }
 
+export interface ProcessOmrOptions {
+  multiSetAnswerKeys?: Record<string, Record<number, string>>;
+  totalQuestions?: number;
+  tenantId?: string;
+  examId?: string;
+}
+
+function safeRect(
+  mat: any,
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number
+) {
+  const x = Math.max(0, Math.min(mat.cols - 1, Math.round(cx - halfW)));
+  const y = Math.max(0, Math.min(mat.rows - 1, Math.round(cy - halfH)));
+  const w = Math.max(1, Math.min(mat.cols - x, Math.round(halfW * 2)));
+  const h = Math.max(1, Math.min(mat.rows - y, Math.round(halfH * 2)));
+  return new cv.Rect(x, y, w, h);
+}
+
 export async function processOmrImage(
   imageSource: HTMLImageElement | HTMLVideoElement,
   width: number,
   height: number,
-  multiSetAnswerKeys: Record<string, Record<number, string>> = {}, // Supports multi-set variants: { SET_A: {...}, SET_B: {...}, ... }
-  totalQuestions: number = 100
+  multiSetAnswerKeysOrOptions:
+    | Record<string, Record<number, string>>
+    | ProcessOmrOptions = {},
+  totalQuestionsArg: number = 100
 ): Promise<ScanResult> {
   if (typeof cv === 'undefined') {
-    throw new Error("OpenCV.js is not loaded. Please include OpenCV.js script in your layout.");
+    throw new Error('OpenCV.js is not loaded. Please include OpenCV.js script in your layout.');
   }
+
+  const isOptionsObject =
+    multiSetAnswerKeysOrOptions &&
+    ('multiSetAnswerKeys' in multiSetAnswerKeysOrOptions ||
+      'tenantId' in multiSetAnswerKeysOrOptions ||
+      'examId' in multiSetAnswerKeysOrOptions ||
+      'totalQuestions' in multiSetAnswerKeysOrOptions);
+
+  const opts: ProcessOmrOptions = isOptionsObject
+    ? (multiSetAnswerKeysOrOptions as ProcessOmrOptions)
+    : {
+        multiSetAnswerKeys: multiSetAnswerKeysOrOptions as Record<
+          string,
+          Record<number, string>
+        >,
+        totalQuestions: totalQuestionsArg,
+      };
+
+  const multiSetAnswerKeys = opts.multiSetAnswerKeys ?? {};
+  const totalQuestions = opts.totalQuestions ?? totalQuestionsArg;
+  const activeTenantId = getActiveTenantId(opts.tenantId);
 
   const canvas = document.createElement('canvas');
   const targetWidth = 720;
-  const scale = targetWidth / width;
+  const scale = targetWidth / Math.max(1, width);
   canvas.width = targetWidth;
-  canvas.height = height * scale;
+  canvas.height = Math.max(1, Math.round(height * scale));
 
   const ctx = canvas.getContext('2d', { alpha: false });
-  if (!ctx) throw new Error("Canvas context creation failed");
+  if (!ctx) throw new Error('Canvas context creation failed');
 
   ctx.drawImage(imageSource, 0, 0, canvas.width, canvas.height);
-  
+
   let src = cv.imread(canvas);
   let gray = new cv.Mat();
   let blurred = new cv.Mat();
   let thresh = new cv.Mat();
   let warped = new cv.Mat();
+  let contours = new cv.MatVector();
+  let hierarchy = new cv.Mat();
+  let docContour = new cv.Mat();
 
   try {
     cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY, 0);
@@ -60,18 +110,15 @@ export async function processOmrImage(
       2
     );
 
-    let contours = new cv.MatVector();
-    let hierarchy = new cv.Mat();
     cv.findContours(thresh, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
 
-    let docContour = new cv.Mat();
     let maxArea = 0;
 
     for (let i = 0; i < contours.size(); ++i) {
-      let cnt = contours.get(i);
-      let area = cv.contourArea(cnt);
-      let peri = cv.arcLength(cnt, true);
-      let approx = new cv.Mat();
+      const cnt = contours.get(i);
+      const area = cv.contourArea(cnt);
+      const peri = cv.arcLength(cnt, true);
+      const approx = new cv.Mat();
       cv.approxPolyDP(cnt, approx, 0.02 * peri, true);
 
       if (area > maxArea && approx.rows === 4) {
@@ -88,17 +135,29 @@ export async function processOmrImage(
     const warpedHeight = 1131;
 
     if (docContour.rows === 4) {
-      let srcPoints = extractOrderedPoints(docContour);
-      let dstPoints = cv.matFromArray(4, 1, cv.CV_32FC2, [
-        0, 0,
-        warpedWidth, 0,
-        warpedWidth, warpedHeight,
-        0, warpedHeight
+      const srcPoints = extractOrderedPoints(docContour);
+      const dstPoints = cv.matFromArray(4, 1, cv.CV_32FC2, [
+        0,
+        0,
+        warpedWidth,
+        0,
+        warpedWidth,
+        warpedHeight,
+        0,
+        warpedHeight,
       ]);
 
-      let dsize = new cv.Size(warpedWidth, warpedHeight);
-      let M = cv.getPerspectiveTransform(srcPoints, dstPoints);
-      cv.warpPerspective(thresh, warped, M, dsize, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar());
+      const dsize = new cv.Size(warpedWidth, warpedHeight);
+      const M = cv.getPerspectiveTransform(srcPoints, dstPoints);
+      cv.warpPerspective(
+        thresh,
+        warped,
+        M,
+        dsize,
+        cv.INTER_LINEAR,
+        cv.BORDER_CONSTANT,
+        new cv.Scalar()
+      );
 
       M.delete();
       srcPoints.delete();
@@ -109,10 +168,9 @@ export async function processOmrImage(
 
     // 1. Detect Student Booklet Series Set (A, B, C, or D) from the top-right series block
     const bookletSeriesList = ['A', 'B', 'C', 'D'];
-    let detectedSet = 'SET_A'; // Default fallback
+    let detectedSet = 'SET_A';
     let maxSetPixelCount = -1;
 
-    // Approximate coordinates for the Booklet Series bubbles on the 800x1131 warped canvas
     const setStartX = 620;
     const setStartY = 115;
     const setCircleSpacing = 16;
@@ -120,18 +178,12 @@ export async function processOmrImage(
 
     for (let sIdx = 0; sIdx < bookletSeriesList.length; sIdx++) {
       const setLetter = bookletSeriesList[sIdx];
-      const cx = setStartX + (sIdx * setCircleSpacing);
+      const cx = setStartX + sIdx * setCircleSpacing;
       const cy = setStartY;
 
-      let rect = new cv.Rect(
-        Math.round(cx - setBubbleRadius),
-        Math.round(cy - setBubbleRadius),
-        Math.round(setBubbleRadius * 2),
-        Math.round(setBubbleRadius * 2)
-      );
-
-      let roi = warped.roi(rect);
-      let pixelCount = cv.countNonZero(roi);
+      const rect = safeRect(warped, cx, cy, setBubbleRadius, setBubbleRadius);
+      const roi = warped.roi(rect);
+      const pixelCount = cv.countNonZero(roi);
 
       if (pixelCount > maxSetPixelCount) {
         maxSetPixelCount = pixelCount;
@@ -140,34 +192,34 @@ export async function processOmrImage(
       roi.delete();
     }
 
-    // Select the appropriate answer key variant based on the detected set
-    const activeAnswerKey = multiSetAnswerKeys[detectedSet] || multiSetAnswerKeys['SET_A'] || {};
+    const activeAnswerKey =
+      multiSetAnswerKeys[detectedSet] || multiSetAnswerKeys['SET_A'] || {};
 
-    const simulatedRoll = "ROLL-" + Math.floor(10000 + Math.random() * 90000);
+    const simulatedRoll = 'ROLL-' + Math.floor(10000 + Math.random() * 90000);
     const analysis: QuestionAnalysis[] = [];
     const editableAnswers: Record<number, string> = {};
     let totalConfidenceAcc = 0;
 
-    const columnsCount = totalQuestions > 120 ? 5 : totalQuestions > 75 ? 4 : totalQuestions > 30 ? 3 : 2;
+    const columnsCount =
+      totalQuestions > 120 ? 5 : totalQuestions > 75 ? 4 : totalQuestions > 30 ? 3 : 2;
     const questionsPerColumn = Math.ceil(totalQuestions / columnsCount);
     const optionsList = ['A', 'B', 'C', 'D'];
 
-    // Dynamically match template's exact sizing parameters
     const bubbleSize = totalQuestions > 100 ? 8.5 : totalQuestions > 60 ? 9.2 : 10;
     const bubbleRadius = bubbleSize / 2;
-    const optionSpacing = bubbleSize + 2.5; // Matches bubbleSize + marginRight (2.5)
+    const optionSpacing = bubbleSize + 2.5;
 
     const columnWidthSpan = 750 / columnsCount;
-    const startY = 340; 
+    const startY = 340;
 
     for (let colIdx = 0; colIdx < columnsCount; colIdx++) {
       const startQ = colIdx * questionsPerColumn + 1;
       const endQ = Math.min((colIdx + 1) * questionsPerColumn, totalQuestions);
-      const colBaseX = 65 + colIdx * columnWidthSpan + 35; 
+      const colBaseX = 65 + colIdx * columnWidthSpan + 35;
 
       let currentY = startY;
 
-      for (let index = 0; index < (endQ - startQ + 1); index++) {
+      for (let index = 0; index < endQ - startQ + 1; index++) {
         const qNum = startQ + index;
         const isGroupBoundary = qNum % 5 === 0 && qNum !== totalQuestions;
 
@@ -180,15 +232,9 @@ export async function processOmrImage(
           const cx = colBaseX + optIdx * optionSpacing;
           const cy = currentY;
 
-          let rect = new cv.Rect(
-            Math.round(cx - bubbleRadius),
-            Math.round(cy - bubbleRadius),
-            Math.round(bubbleRadius * 2),
-            Math.round(bubbleRadius * 2)
-          );
-
-          let roi = warped.roi(rect);
-          let pixelCount = cv.countNonZero(roi);
+          const rect = safeRect(warped, cx, cy, bubbleRadius, bubbleRadius);
+          const roi = warped.roi(rect);
+          const pixelCount = cv.countNonZero(roi);
           optionCounts[opt] = pixelCount;
 
           if (pixelCount > maxPixelCount) {
@@ -200,10 +246,12 @@ export async function processOmrImage(
         }
 
         const totalDensity = Object.values(optionCounts).reduce((a, b) => a + b, 0);
-        const confidence = totalDensity > 0 ? Number(((maxPixelCount / totalDensity) * 100).toFixed(1)) : 85.0;
+        const confidence =
+          totalDensity > 0
+            ? Number(((maxPixelCount / totalDensity) * 100).toFixed(1))
+            : 85.0;
         const clampedConfidence = Math.min(Math.max(confidence, 75), 99.9);
 
-        // Map evaluation against the correct answer key variant for the detected set
         const correct = activeAnswerKey[qNum] || 'A';
         const isMatch = detectedOption === correct;
 
@@ -212,35 +260,39 @@ export async function processOmrImage(
           detectedAnswer: detectedOption,
           correctAnswer: correct,
           isCorrect: isMatch,
-          confidence: clampedConfidence
+          confidence: clampedConfidence,
         });
 
         editableAnswers[qNum] = detectedOption;
         totalConfidenceAcc += clampedConfidence;
 
-        const activeRowSpacing = totalQuestions > 100 ? 2 : totalQuestions > 60 ? 2.6 : totalQuestions > 30 ? 3.4 : 4.2;
+        const activeRowSpacing =
+          totalQuestions > 100 ? 2 : totalQuestions > 60 ? 2.6 : totalQuestions > 30 ? 3.4 : 4.2;
         const boundaryMultiplier = isGroupBoundary ? 1.5 : 1.0;
         const extraBoundaryPadding = isGroupBoundary ? 5 : 0;
-        
-        currentY += (activeRowSpacing * boundaryMultiplier) + extraBoundaryPadding + (bubbleRadius * 2);
+
+        currentY += activeRowSpacing * boundaryMultiplier + extraBoundaryPadding + bubbleRadius * 2;
       }
     }
 
-    const overallConfidence = Number((totalConfidenceAcc / analysis.length).toFixed(1));
-
-    contours.delete();
-    hierarchy.delete();
-    docContour.delete();
+    const overallConfidence =
+      analysis.length > 0
+        ? Number((totalConfidenceAcc / analysis.length).toFixed(1))
+        : 0;
 
     return {
+      tenantId: activeTenantId,
+      examId: opts.examId,
       studentRoll: simulatedRoll,
       detectedSet,
       analysis,
       overallConfidence,
-      editableAnswers
+      editableAnswers,
     };
-
   } finally {
+    contours.delete();
+    hierarchy.delete();
+    docContour.delete();
     src.delete();
     gray.delete();
     blurred.delete();
@@ -252,19 +304,23 @@ export async function processOmrImage(
 }
 
 function extractOrderedPoints(contour: any) {
-  let pts = [];
+  const pts: { x: number; y: number }[] = [];
   for (let i = 0; i < 4; i++) {
     pts.push({ x: contour.data32S[i * 2], y: contour.data32S[i * 2 + 1] });
   }
-  
+
   pts.sort((a, b) => a.y - b.y);
-  let top = pts.slice(0, 2).sort((a, b) => a.x - b.x);
-  let bottom = pts.slice(2, 4).sort((a, b) => a.x - b.x);
+  const top = pts.slice(0, 2).sort((a, b) => a.x - b.x);
+  const bottom = pts.slice(2, 4).sort((a, b) => a.x - b.x);
 
   return cv.matFromArray(4, 1, cv.CV_32FC2, [
-    top[0].x, top[0].y,
-    top[1].x, top[1].y,
-    bottom[1].x, bottom[1].y,
-    bottom[0].x, bottom[0].y
+    top[0].x,
+    top[0].y,
+    top[1].x,
+    top[1].y,
+    bottom[1].x,
+    bottom[1].y,
+    bottom[0].x,
+    bottom[0].y,
   ]);
 }

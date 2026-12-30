@@ -4,6 +4,8 @@
 import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { examviaSyncEngine } from '@/lib/syncEngine';
+import { setActiveTenantId } from '@/lib/tenant';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -50,9 +52,19 @@ export default function LoginPage() {
       if (!response.ok || !data.success) {
         throw new Error(data.message || 'Authentication failed.');
       }
+      if (data.tenantId) {
+        setActiveTenantId(data.tenantId);
+      }
 
-      // Successful authentication: HTTP-only cookie is set by API route, now redirect to dashboard
-      router.push('/dashboard');
+      // Best-effort initial sync/hydration; don't block login if offline
+      try {
+        await examviaSyncEngine.syncOnLogin(data.tenantId);
+      } catch (err) {
+        console.warn('Post-login sync deferred:', err);
+      }
+
+      router.refresh();
+      router.replace('/dashboard');
     } catch (error: any) {
       setErrorMessage(error.message || 'Authentication failed. Please verify your credentials.');
     } finally {

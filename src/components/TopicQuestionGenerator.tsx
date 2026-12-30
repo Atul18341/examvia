@@ -1,9 +1,10 @@
 // src/components/TopicQuestionGenerator.tsx
 'use client';
 
-import { useState } from 'react';
+import { useState, useMemo } from 'react';
 import { Sparkles, Save, RefreshCw, CheckCircle2, AlertCircle } from 'lucide-react';
-import { db } from '@/lib/db';
+import { db, getTenantExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import {
   buildMultiSetExamData,
   type OptionLetter,
@@ -12,6 +13,7 @@ import {
 
 interface TopicQuestionGeneratorProps {
   examId: string;
+  tenantId?: string;
   defaultTotalQuestions?: number;
   onSaved?: () => void;
 }
@@ -20,9 +22,12 @@ const OPTIONS: OptionLetter[] = ['A', 'B', 'C', 'D'];
 
 export default function TopicQuestionGenerator({
   examId,
+  tenantId,
   defaultTotalQuestions = 20,
   onSaved,
 }: TopicQuestionGeneratorProps) {
+  const activeTenantId = useMemo(() => getActiveTenantId(tenantId), [tenantId]);
+
   const [topic, setTopic] = useState('');
   const [level, setLevel] = useState('Class 10 / Board');
   const [language, setLanguage] = useState<'en' | 'hi' | 'bilingual'>('en');
@@ -46,6 +51,7 @@ export default function TopicQuestionGenerator({
       const res = await fetch('/api/exams/generate-questions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
         body: JSON.stringify({
           topic,
           level,
@@ -111,14 +117,17 @@ export default function TopicQuestionGenerator({
     setNotice(null);
 
     try {
-      const existingExam: any = await db.exams.get(examId);
+      const existingExam: any = await getTenantExam(activeTenantId, examId);
       if (!existingExam) {
-        throw new Error(`Exam ${examId} not found in local IndexedDB.`);
+        throw new Error(
+          `Exam ${examId} not found in local IndexedDB for your active coaching workspace.`
+        );
       }
 
+      const resolvedTenantId = existingExam.tenantId || activeTenantId;
       const isMultiSet = existingExam.enableSets !== undefined ? existingExam.enableSets : true;
       const payload = buildMultiSetExamData(generated, {
-        examId,
+        examId: `${resolvedTenantId}:${examId}`,
         subjects: existingExam.subjects,
         shuffleOptions: isMultiSet,
         deterministic: true,
@@ -134,6 +143,7 @@ export default function TopicQuestionGenerator({
 
       await db.exams.put({
         ...existingExam,
+        tenantId: resolvedTenantId,
         totalQuestions: generated.length,
         questionPaper: payload.questionPaper,
         answerKey: isMultiSet

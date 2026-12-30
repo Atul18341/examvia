@@ -1,21 +1,32 @@
 // components/OMRSimulator.tsx
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { LocalExam } from '@/lib/db';
+import { getActiveTenantId } from '@/lib/tenant';
 import QRCode from 'qrcode';
 
 interface OMRSimulatorProps {
   exam: LocalExam;
   examId: string;
   serialNumber: string;
+  tenantId?: string;
 }
 
 const ORGANIZER_NAME = "Let's Inspire Bihar Madhubani Chapter";
 const OPTIONS = ['A', 'B', 'C', 'D'];
 const BOOKLET_SERIES_LIST = ['A', 'B', 'C', 'D'];
 
-export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulatorProps) {
+export default function OMRSimulator({
+  exam,
+  examId,
+  serialNumber,
+  tenantId,
+}: OMRSimulatorProps) {
+  const activeTenantId = useMemo(
+    () => getActiveTenantId(tenantId || (exam as any)?.tenantId),
+    [tenantId, exam]
+  );
   const totalQuestions = exam.totalQuestions || 100;
 
   // Simulated candidate & sheet state
@@ -37,15 +48,16 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
       try {
         const payload = JSON.stringify({
           examId,
+          tenantId: activeTenantId,
           title: exam.examTitle,
           questions: totalQuestions,
           duration: exam.durationMinutes,
-          platform: 'Examvia-LYSS'
+          platform: 'Examvia-LYSS',
         });
         const url = await QRCode.toDataURL(payload, {
           width: 180,
           margin: 1,
-          color: { dark: '#0f172a', light: '#ffffff' }
+          color: { dark: '#0f172a', light: '#ffffff' },
         });
         if (active) setQrDataUrl(url);
       } catch (err) {
@@ -56,7 +68,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     return () => {
       active = false;
     };
-  }, [examId, exam.examTitle, exam.durationMinutes, totalQuestions]);
+  }, [examId, activeTenantId, exam.examTitle, exam.durationMinutes, totalQuestions]);
 
   const columnsCount =
     totalQuestions > 120 ? 5 : totalQuestions > 75 ? 4 : totalQuestions > 30 ? 3 : 2;
@@ -65,14 +77,13 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
   const handleBubbleClick = (qNum: number, option: string) => {
     setAnswers((prev) => ({
       ...prev,
-      [qNum]: prev[qNum] === option ? '' : option
+      [qNum]: prev[qNum] === option ? '' : option,
     }));
   };
 
   const handleFillRandom = () => {
     const randomAnswers: Record<number, string> = {};
     for (let q = 1; q <= totalQuestions; q++) {
-      // Leave ~10% unattempted to simulate realistic exam behavior
       if (Math.random() > 0.1) {
         randomAnswers[q] = OPTIONS[Math.floor(Math.random() * OPTIONS.length)];
       }
@@ -90,10 +101,9 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
    * the exact proportions and fiducial corner markers of OMRTemplate.tsx.
    */
   const generateScannedSheetImage = async (): Promise<string> => {
-    // A4 proportions matching 595 x 842 pt scaled by ~2.083x (150 DPI)
     const A4_W = 1240;
     const A4_H = 1754;
-    const SCALE = A4_W / 595; // ~2.084
+    const SCALE = A4_W / 595;
 
     const canvas = document.createElement('canvas');
     canvas.width = A4_W;
@@ -101,15 +111,13 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     const ctx = canvas.getContext('2d');
     if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-    // Fill background (slightly off-white if simulating real scan)
     ctx.fillStyle = simulateRealScan ? '#f7f6f2' : '#ffffff';
     ctx.fillRect(0, 0, A4_W, A4_H);
 
     ctx.save();
 
-    // Apply subtle realistic camera/scanner skew if enabled
     if (simulateRealScan) {
-      const angleRad = ((Math.random() * 2.4 - 1.2) * Math.PI) / 180; // ±1.2 deg skew
+      const angleRad = ((Math.random() * 2.4 - 1.2) * Math.PI) / 180;
       ctx.translate(A4_W / 2, A4_H / 2);
       ctx.rotate(angleRad);
       ctx.scale(0.985, 0.985);
@@ -118,17 +126,15 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
 
     const s = (pt: number) => pt * SCALE;
 
-    // 1. Top & Bottom Corner Alignment Markers (matching pdfStyles.cornerBox: 16x16pt at 10pt padding)
+    // 1. Top & Bottom Corner Alignment Markers
     const pad = s(10);
     const markerSize = s(16);
     const topMarkerY = s(12);
     const bottomMarkerY = A4_H - s(88);
 
     ctx.fillStyle = '#000000';
-    // Top-Left & Top-Right
     ctx.fillRect(pad, topMarkerY, markerSize, markerSize);
     ctx.fillRect(A4_W - pad - markerSize, topMarkerY, markerSize, markerSize);
-    // Bottom-Left & Bottom-Right
     ctx.fillRect(pad, bottomMarkerY, markerSize, markerSize);
     ctx.fillRect(A4_W - pad - markerSize, bottomMarkerY, markerSize, markerSize);
 
@@ -136,7 +142,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     const headerY = s(32);
     const headerH = s(56);
 
-    // Logo Box (Left)
     const logoW = s(80);
     ctx.fillStyle = '#f8fafc';
     ctx.fillRect(pad, headerY, logoW, headerH);
@@ -150,7 +155,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.fillText("LET'S INSPIRE", pad + logoW / 2, headerY + headerH * 0.44);
     ctx.fillText('BIHAR', pad + logoW / 2, headerY + headerH * 0.64);
 
-    // QR Badge Box (Right)
     const qrBoxW = s(55);
     const qrBoxX = A4_W - pad - qrBoxW;
     ctx.fillStyle = '#f8fafc';
@@ -172,16 +176,18 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.font = `600 ${s(6)}px system-ui, sans-serif`;
     ctx.fillText(examId, qrBoxX + qrBoxW / 2, headerY + headerH - s(2.5));
 
-    // Header Center Titles
     ctx.fillStyle = '#0f172a';
     ctx.font = `700 ${s(14.5)}px system-ui, sans-serif`;
     ctx.fillText(ORGANIZER_NAME.toUpperCase(), A4_W / 2, headerY + s(22));
 
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(18)}px system-ui, sans-serif`;
-    ctx.fillText((exam.examTitle || 'PRATIBHA KHOJ 2026').toUpperCase(), A4_W / 2, headerY + s(44));
+    ctx.fillText(
+      (exam.examTitle || 'PRATIBHA KHOJ 2026').toUpperCase(),
+      A4_W / 2,
+      headerY + s(44)
+    );
 
-    // Header Bottom Divider
     const headerBottomY = headerY + headerH + s(4);
     ctx.beginPath();
     ctx.moveTo(pad, headerBottomY);
@@ -190,13 +196,12 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.lineWidth = s(1.5);
     ctx.stroke();
 
-    // 3. Top Section (Candidate Info + Instructions + Booklet Series)
+    // 3. Top Section
     const topSecY = headerBottomY + s(5);
     const topSecH = s(112);
     const gap = s(4);
     const usableW = A4_W - pad * 2;
 
-    // Proportional widths matching flex: 2.3 : 2.1 : 1
     const totalFlex = 2.3 + 2.1 + 1;
     const infoW = ((usableW - gap * 2) * 2.3) / totalFlex;
     const instW = ((usableW - gap * 2) * 2.1) / totalFlex;
@@ -252,7 +257,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     const labelColW = s(72);
     const valX = infoX + innerPad + labelColW;
 
-    // Row 1: Candidate Name
     let rowY = titleY + s(14);
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7.5)}px system-ui, sans-serif`;
@@ -276,7 +280,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
       ctx.fillText(candidateName.trim(), valX + s(4), rowY + s(5));
     }
 
-    // Row 2: Roll Number Comb Boxes (7 digits)
     rowY += s(21);
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7.5)}px system-ui, sans-serif`;
@@ -306,7 +309,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
       }
     }
 
-    // Row 3: Center Code Comb Boxes (4 digits)
     rowY += s(21);
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7.5)}px system-ui, sans-serif`;
@@ -333,7 +335,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
       }
     }
 
-    // Row 4: Allotted Time
     rowY += s(20);
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7.5)}px system-ui, sans-serif`;
@@ -349,19 +350,34 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
 
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7)}px system-ui, sans-serif`;
-    ctx.fillText('• Use Black/Blue Ballpoint pen only.', instX + innerPad, topSecY + innerPad + s(24));
+    ctx.fillText(
+      '• Use Black/Blue Ballpoint pen only.',
+      instX + innerPad,
+      topSecY + innerPad + s(24)
+    );
     ctx.fillStyle = '#64748b';
     ctx.font = `600 ${s(6.5)}px system-ui, sans-serif`;
-    ctx.fillText('• केवल काले/नीले बॉलपॉइंट पेन का उपयोग करें।', instX + innerPad, topSecY + innerPad + s(33));
+    ctx.fillText(
+      '• केवल काले/नीले बॉलपॉइंट पेन का उपयोग करें।',
+      instX + innerPad,
+      topSecY + innerPad + s(33)
+    );
 
     ctx.fillStyle = '#334155';
     ctx.font = `700 ${s(7)}px system-ui, sans-serif`;
-    ctx.fillText('• Do not fold or make stray marks.', instX + innerPad, topSecY + innerPad + s(46));
+    ctx.fillText(
+      '• Do not fold or make stray marks.',
+      instX + innerPad,
+      topSecY + innerPad + s(46)
+    );
     ctx.fillStyle = '#64748b';
     ctx.font = `600 ${s(6.5)}px system-ui, sans-serif`;
-    ctx.fillText('• इसे मोड़ें नहीं या कोई अन्य निशान न लगाएं।', instX + innerPad, topSecY + innerPad + s(55));
+    ctx.fillText(
+      '• इसे मोड़ें नहीं या कोई अन्य निशान न लगाएं।',
+      instX + innerPad,
+      topSecY + innerPad + s(55)
+    );
 
-    // Correct vs Wrong Bubble Legend
     const legY = topSecY + innerPad + s(74);
     ctx.beginPath();
     ctx.arc(instX + innerPad + s(6), legY, s(4.5), 0, Math.PI * 2);
@@ -384,7 +400,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.fillStyle = '#334155';
     ctx.fillText('Wrong (गलत)', wrongX + s(8), legY + s(2));
 
-    // 3c. Booklet Series Box (Filled Bubble for selectedBooklet)
+    // 3c. Booklet Series Box
     ctx.textAlign = 'center';
     ctx.fillStyle = '#0f172a';
     ctx.font = `700 ${s(8.5)}px system-ui, sans-serif`;
@@ -428,7 +444,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.textAlign = 'right';
     ctx.fillText(`TOTAL Qs: ${totalQuestions}`, A4_W - pad - s(6), metaY + s(11));
 
-    // 5. Question Response Grid (Exact SVG Geometry Mirror from OMRTemplate.tsx)
+    // 5. Question Response Grid
     const gridY = metaY + metaH + s(5);
     const gridH = s(515);
     ctx.fillStyle = '#fafafa';
@@ -468,13 +484,11 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
         const cy = colAreaY + s(index * rowStepPt + rowStepPt / 2);
         const dividerY = colAreaY + s((index + 1) * rowStepPt);
 
-        // Question Number Label
         ctx.textAlign = 'right';
         ctx.fillStyle = '#1e293b';
         ctx.font = `700 ${s(fontSizeNumPt)}px system-ui, sans-serif`;
         ctx.fillText(formattedQNum, colOriginX + s(labelXPt), cy + s(fontSizeNumPt * 0.35));
 
-        // Option Bubbles (A, B, C, D)
         OPTIONS.forEach((opt, optIdx) => {
           const cx = colOriginX + s(firstBubbleXPt + optIdx * (bubbleRadiusPt * 2 + bubbleGapPt));
           const r = s(bubbleRadiusPt);
@@ -494,7 +508,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
           ctx.fillText(opt, cx, cy + s(optFontSizePt * 0.35));
         });
 
-        // 5-row Group Divider
         if (isGroupBoundary) {
           ctx.beginPath();
           ctx.moveTo(colOriginX + s(2), dividerY);
@@ -518,7 +531,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     const sigLineY = sigSectionY + s(32);
     const sigW = s(150);
 
-    // Candidate Signature
     ctx.beginPath();
     ctx.moveTo(pad, sigLineY);
     ctx.lineTo(pad + sigW, sigLineY);
@@ -535,7 +547,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.font = `600 ${s(5.5)}px system-ui, sans-serif`;
     ctx.fillText('परीक्षार्थी के हस्ताक्षर', pad + sigW, sigLineY + s(8));
 
-    // Invigilator Signature
     const invX = A4_W - pad - sigW;
     ctx.beginPath();
     ctx.moveTo(invX, sigLineY);
@@ -552,7 +563,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
     ctx.font = `600 ${s(5.5)}px system-ui, sans-serif`;
     ctx.fillText('कक्ष निरीक्षक के हस्ताक्षर / मुहर', A4_W - pad, sigLineY + s(8));
 
-    // Footer
     const footerY = sigLineY + s(18);
     ctx.textAlign = 'center';
     ctx.fillStyle = '#64748b';
@@ -561,7 +571,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
 
     ctx.restore();
 
-    // Add subtle scanner grain/noise if simulating real scan
     if (simulateRealScan) {
       const imgData = ctx.getImageData(0, 0, A4_W, A4_H);
       const data = imgData.data;
@@ -585,6 +594,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
 
       const scanPayload = {
         examId,
+        tenantId: activeTenantId,
         serialNumber,
         candidateName: candidateName.trim(),
         rollNumber,
@@ -593,7 +603,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
         answers,
         imageResolution: '1240x1754 (A4 150 DPI)',
         simulatedScanNoise: simulateRealScan,
-        timestamp: new Date().toISOString()
+        timestamp: new Date().toISOString(),
       };
       console.log('Generated Scannable OMR Image + Ground Truth Payload:', scanPayload);
     } catch (error) {
@@ -622,7 +632,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
           Fill bubbles interactively, then render a full 150 DPI A4 scannable PNG image with corner alignment markers.
         </p>
 
-        {/* Quick Simulator Utility Controls */}
         <div style={simStyles.toolbar}>
           <button type="button" onClick={handleFillRandom} style={simStyles.toolBtn}>
             Auto-Fill Random Answers
@@ -775,7 +784,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
                     style={{
                       ...simStyles.seriesCircleBtn,
                       backgroundColor: active ? '#0f172a' : '#ffffff',
-                      color: active ? '#ffffff' : '#0f172a'
+                      color: active ? '#ffffff' : '#0f172a',
                     }}
                   >
                     {series}
@@ -795,13 +804,16 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
         <div
           style={{
             ...simStyles.gridColumnsWrap,
-            gridTemplateColumns: `repeat(${columnsCount}, minmax(0, 1fr))`
+            gridTemplateColumns: `repeat(${columnsCount}, minmax(0, 1fr))`,
           }}
         >
           {Array.from({ length: columnsCount }).map((_, colIdx) => {
             const startQ = colIdx * questionsPerColumn + 1;
             const endQ = Math.min((colIdx + 1) * questionsPerColumn, totalQuestions);
-            const qNums = Array.from({ length: Math.max(0, endQ - startQ + 1) }, (__, idx) => startQ + idx);
+            const qNums = Array.from(
+              { length: Math.max(0, endQ - startQ + 1) },
+              (__, idx) => startQ + idx
+            );
 
             return (
               <div key={colIdx} style={simStyles.columnCard}>
@@ -816,7 +828,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
                         ...simStyles.questionRow,
                         borderBottom: isGroupBoundary ? '1px solid #cbd5e1' : 'none',
                         paddingBottom: isGroupBoundary ? '4px' : '2px',
-                        marginBottom: isGroupBoundary ? '3px' : '1px'
+                        marginBottom: isGroupBoundary ? '3px' : '1px',
                       }}
                     >
                       <span style={simStyles.qNum}>{formattedQ}</span>
@@ -831,7 +843,7 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
                               style={{
                                 ...simStyles.bubbleBtn,
                                 backgroundColor: isSelected ? '#0f172a' : '#ffffff',
-                                color: isSelected ? '#ffffff' : '#334155'
+                                color: isSelected ? '#ffffff' : '#334155',
                               }}
                             >
                               {opt}
@@ -874,7 +886,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
         </div>
       </div>
 
-      {/* Generate & Download Scannable Image Actions */}
       <div style={simStyles.actionFooter}>
         <button
           type="button"
@@ -882,7 +893,9 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
           disabled={isRenderingImage}
           style={simStyles.scanButton}
         >
-          {isRenderingImage ? 'Rendering Scannable A4 Image...' : 'Generate Scanned OMR Image (PNG)'}
+          {isRenderingImage
+            ? 'Rendering Scannable A4 Image...'
+            : 'Generate Scanned OMR Image (PNG)'}
         </button>
 
         {scannedImageUrl && (
@@ -896,7 +909,6 @@ export default function OMRSimulator({ exam, examId, serialNumber }: OMRSimulato
         )}
       </div>
 
-      {/* Generated Scannable Image Preview */}
       {scannedImageUrl && (
         <div style={simStyles.outputCard}>
           <div style={simStyles.outputHeader}>
@@ -919,29 +931,29 @@ const simStyles: Record<string, React.CSSProperties> = {
     padding: '20px',
     maxWidth: '920px',
     margin: '0 auto',
-    fontFamily: '"Noto Sans Devanagari", system-ui, -apple-system, sans-serif'
+    fontFamily: '"Noto Sans Devanagari", system-ui, -apple-system, sans-serif',
   },
   header: {
     textAlign: 'center',
-    marginBottom: '16px'
+    marginBottom: '16px',
   },
   title: {
     fontSize: '20px',
     fontWeight: 700,
     color: '#0f172a',
-    margin: '0 0 4px 0'
+    margin: '0 0 4px 0',
   },
   subtitle: {
     fontSize: '13px',
     color: '#64748b',
-    margin: '0 0 12px 0'
+    margin: '0 0 12px 0',
   },
   toolbar: {
     display: 'flex',
     flexWrap: 'wrap',
     justifyContent: 'center',
     alignItems: 'center',
-    gap: '10px'
+    gap: '10px',
   },
   toolBtn: {
     backgroundColor: '#0f172a',
@@ -951,7 +963,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     borderRadius: '6px',
     fontSize: '12px',
     fontWeight: 600,
-    cursor: 'pointer'
+    cursor: 'pointer',
   },
   toolBtnSecondary: {
     backgroundColor: '#ffffff',
@@ -961,7 +973,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     borderRadius: '6px',
     fontSize: '12px',
     fontWeight: 600,
-    cursor: 'pointer'
+    cursor: 'pointer',
   },
   checkboxLabel: {
     display: 'inline-flex',
@@ -974,26 +986,26 @@ const simStyles: Record<string, React.CSSProperties> = {
     backgroundColor: '#f1f5f9',
     padding: '6px 10px',
     borderRadius: '6px',
-    border: '1px solid #cbd5e1'
+    border: '1px solid #cbd5e1',
   },
   sheet: {
     backgroundColor: '#ffffff',
     border: '1.5px solid #0f172a',
     borderRadius: '6px',
     padding: '12px',
-    boxShadow: '0 6px 16px rgba(15, 23, 42, 0.08)'
+    boxShadow: '0 6px 16px rgba(15, 23, 42, 0.08)',
   },
   cornerRow: {
     display: 'flex',
     justifyContent: 'space-between',
     alignItems: 'center',
     marginBottom: '6px',
-    marginTop: '2px'
+    marginTop: '2px',
   },
   cornerBox: {
     width: '14px',
     height: '14px',
-    backgroundColor: '#0f172a'
+    backgroundColor: '#0f172a',
   },
   sheetHeader: {
     display: 'flex',
@@ -1002,7 +1014,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     gap: '10px',
     borderBottom: '1.5px solid #0f172a',
     paddingBottom: '8px',
-    marginBottom: '8px'
+    marginBottom: '8px',
   },
   logoBox: {
     width: '72px',
@@ -1013,29 +1025,29 @@ const simStyles: Record<string, React.CSSProperties> = {
     flexDirection: 'column',
     alignItems: 'center',
     justifyContent: 'center',
-    flexShrink: 0
+    flexShrink: 0,
   },
   logoText: {
     fontSize: '8px',
     fontWeight: 700,
     color: '#334155',
-    lineHeight: 1.2
+    lineHeight: 1.2,
   },
   headerCenter: {
     flex: 1,
-    textAlign: 'center'
+    textAlign: 'center',
   },
   organizerTitle: {
     fontSize: '13px',
     fontWeight: 700,
     color: '#0f172a',
-    letterSpacing: '0.4px'
+    letterSpacing: '0.4px',
   },
   examTitle: {
     fontSize: '16px',
     fontWeight: 700,
     color: '#334155',
-    marginTop: '2px'
+    marginTop: '2px',
   },
   qrBox: {
     width: '54px',
@@ -1045,11 +1057,11 @@ const simStyles: Record<string, React.CSSProperties> = {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
-    flexShrink: 0
+    flexShrink: 0,
   },
   qrImg: {
     width: '44px',
-    height: '44px'
+    height: '44px',
   },
   qrFallback: {
     width: '44px',
@@ -1058,24 +1070,24 @@ const simStyles: Record<string, React.CSSProperties> = {
     alignItems: 'center',
     justifyContent: 'center',
     fontSize: '10px',
-    color: '#64748b'
+    color: '#64748b',
   },
   qrCodeLabel: {
     fontSize: '8px',
     color: '#475569',
-    marginTop: '2px'
+    marginTop: '2px',
   },
   topSection: {
     display: 'grid',
     gridTemplateColumns: '2.3fr 2.1fr 0.85fr',
     gap: '8px',
-    marginBottom: '8px'
+    marginBottom: '8px',
   },
   infoBox: {
     border: '1px solid #cbd5e1',
     borderRadius: '4px',
     padding: '8px',
-    backgroundColor: '#f8fafc'
+    backgroundColor: '#f8fafc',
   },
   serialRow: {
     display: 'flex',
@@ -1085,18 +1097,18 @@ const simStyles: Record<string, React.CSSProperties> = {
     border: '1px solid #94a3b8',
     borderRadius: '3px',
     padding: '3px 6px',
-    marginBottom: '6px'
+    marginBottom: '6px',
   },
   serialLabel: {
     fontSize: '9px',
     fontWeight: 700,
-    color: '#1e293b'
+    color: '#1e293b',
   },
   serialValue: {
     fontSize: '10px',
     fontWeight: 700,
     color: '#0f172a',
-    letterSpacing: '0.5px'
+    letterSpacing: '0.5px',
   },
   boxTitle: {
     fontSize: '10px',
@@ -1104,31 +1116,31 @@ const simStyles: Record<string, React.CSSProperties> = {
     color: '#0f172a',
     borderBottom: '1px solid #e2e8f0',
     paddingBottom: '3px',
-    marginBottom: '6px'
+    marginBottom: '6px',
   },
   infoRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: '6px',
-    marginBottom: '6px'
+    marginBottom: '6px',
   },
   labelPair: {
     width: '95px',
     display: 'flex',
     flexDirection: 'column',
-    flexShrink: 0
+    flexShrink: 0,
   },
   labelEn: {
     fontSize: '9.5px',
     fontWeight: 700,
     color: '#334155',
-    lineHeight: 1.15
+    lineHeight: 1.15,
   },
   labelHi: {
     fontSize: '9px',
     color: '#64748b',
-    lineHeight: 1.15
+    lineHeight: 1.15,
   },
   nameInput: {
     flex: 1,
@@ -1138,7 +1150,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     backgroundColor: '#ffffff',
     border: 'none',
     borderBottom: '1px solid #94a3b8',
-    outline: 'none'
+    outline: 'none',
   },
   combInput: {
     width: '112px',
@@ -1150,7 +1162,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     backgroundColor: '#ffffff',
     border: '1px solid #94a3b8',
     borderRadius: '2px',
-    outline: 'none'
+    outline: 'none',
   },
   combInputShort: {
     width: '74px',
@@ -1162,13 +1174,13 @@ const simStyles: Record<string, React.CSSProperties> = {
     backgroundColor: '#ffffff',
     border: '1px solid #94a3b8',
     borderRadius: '2px',
-    outline: 'none'
+    outline: 'none',
   },
   staticValue: {
     flex: 1,
     fontSize: '10px',
     fontWeight: 700,
-    color: '#0f172a'
+    color: '#0f172a',
   },
   instructionBox: {
     border: '1px solid #cbd5e1',
@@ -1177,21 +1189,21 @@ const simStyles: Record<string, React.CSSProperties> = {
     backgroundColor: '#f8fafc',
     display: 'flex',
     flexDirection: 'column',
-    justifyContent: 'space-between'
+    justifyContent: 'space-between',
   },
   instItem: {
-    marginBottom: '4px'
+    marginBottom: '4px',
   },
   instEn: {
     fontSize: '9.5px',
     fontWeight: 700,
     color: '#334155',
-    lineHeight: 1.2
+    lineHeight: 1.2,
   },
   instHi: {
     fontSize: '9px',
     color: '#64748b',
-    lineHeight: 1.2
+    lineHeight: 1.2,
   },
   legendRow: {
     display: 'flex',
@@ -1199,19 +1211,19 @@ const simStyles: Record<string, React.CSSProperties> = {
     gap: '6px',
     borderTop: '1px solid #cbd5e1',
     paddingTop: '5px',
-    marginTop: '4px'
+    marginTop: '4px',
   },
   legendItem: {
     display: 'flex',
     alignItems: 'center',
-    gap: '4px'
+    gap: '4px',
   },
   dotCorrect: {
     width: '10px',
     height: '10px',
     borderRadius: '50%',
     backgroundColor: '#0f172a',
-    display: 'inline-block'
+    display: 'inline-block',
   },
   dotWrong: {
     width: '10px',
@@ -1223,18 +1235,18 @@ const simStyles: Record<string, React.CSSProperties> = {
     fontWeight: 700,
     display: 'inline-flex',
     alignItems: 'center',
-    justifyContent: 'center'
+    justifyContent: 'center',
   },
   legendEn: {
     fontSize: '8px',
     fontWeight: 700,
     color: '#334155',
-    lineHeight: 1.1
+    lineHeight: 1.1,
   },
   legendHi: {
     fontSize: '8px',
     color: '#64748b',
-    lineHeight: 1.1
+    lineHeight: 1.1,
   },
   seriesBox: {
     border: '1px solid #cbd5e1',
@@ -1244,24 +1256,24 @@ const simStyles: Record<string, React.CSSProperties> = {
     display: 'flex',
     flexDirection: 'column',
     alignItems: 'center',
-    justifyContent: 'space-between'
+    justifyContent: 'space-between',
   },
   seriesTitleWrap: {
     textAlign: 'center',
-    width: '100%'
+    width: '100%',
   },
   seriesSubHi: {
     fontSize: '8.5px',
     fontWeight: 700,
     color: '#64748b',
     marginTop: '-4px',
-    marginBottom: '4px'
+    marginBottom: '4px',
   },
   seriesList: {
     display: 'flex',
     flexDirection: 'column',
     gap: '4px',
-    alignItems: 'center'
+    alignItems: 'center',
   },
   seriesCircleBtn: {
     width: '22px',
@@ -1273,7 +1285,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     cursor: 'pointer',
     display: 'flex',
     alignItems: 'center',
-    justifyContent: 'center'
+    justifyContent: 'center',
   },
   metaBar: {
     backgroundColor: '#0f172a',
@@ -1284,7 +1296,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     justifyContent: 'space-between',
     fontSize: '10px',
     fontWeight: 700,
-    marginBottom: '8px'
+    marginBottom: '8px',
   },
   gridColumnsWrap: {
     display: 'grid',
@@ -1294,28 +1306,28 @@ const simStyles: Record<string, React.CSSProperties> = {
     borderRadius: '4px',
     padding: '8px',
     maxHeight: '520px',
-    overflowY: 'auto'
+    overflowY: 'auto',
   },
   columnCard: {
     display: 'flex',
-    flexDirection: 'column'
+    flexDirection: 'column',
   },
   questionRow: {
     display: 'flex',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: '4px'
+    gap: '4px',
   },
   qNum: {
     fontSize: '10px',
     fontWeight: 700,
     color: '#1e293b',
     width: '20px',
-    textAlign: 'right'
+    textAlign: 'right',
   },
   bubblesRow: {
     display: 'flex',
-    gap: '4px'
+    gap: '4px',
   },
   bubbleBtn: {
     width: '18px',
@@ -1328,7 +1340,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     display: 'inline-flex',
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 0
+    padding: 0,
   },
   signatureRow: {
     display: 'flex',
@@ -1336,28 +1348,28 @@ const simStyles: Record<string, React.CSSProperties> = {
     gap: '24px',
     borderTop: '1px solid #cbd5e1',
     paddingTop: '18px',
-    marginTop: '8px'
+    marginTop: '8px',
   },
   sigBlock: {
     flex: 1,
-    maxWidth: '220px'
+    maxWidth: '220px',
   },
   sigLine: {
     borderBottom: '1px solid #0f172a',
     height: '14px',
-    marginBottom: '3px'
+    marginBottom: '3px',
   },
   sigLabels: {
     display: 'flex',
     justifyContent: 'space-between',
-    fontSize: '8.5px'
+    fontSize: '8.5px',
   },
   sigEn: {
     fontWeight: 700,
-    color: '#1e293b'
+    color: '#1e293b',
   },
   sigHi: {
-    color: '#64748b'
+    color: '#64748b',
   },
   footer: {
     borderTop: '1px solid #e2e8f0',
@@ -1365,14 +1377,14 @@ const simStyles: Record<string, React.CSSProperties> = {
     paddingTop: '5px',
     textAlign: 'center',
     fontSize: '9.5px',
-    color: '#64748b'
+    color: '#64748b',
   },
   actionFooter: {
     display: 'flex',
     flexWrap: 'wrap',
     justifyContent: 'center',
     gap: '12px',
-    marginTop: '16px'
+    marginTop: '16px',
   },
   scanButton: {
     backgroundColor: '#059669',
@@ -1383,7 +1395,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     fontSize: '14px',
     fontWeight: 700,
     cursor: 'pointer',
-    boxShadow: '0 2px 4px rgba(5, 150, 105, 0.25)'
+    boxShadow: '0 2px 4px rgba(5, 150, 105, 0.25)',
   },
   downloadButton: {
     backgroundColor: '#0f172a',
@@ -1394,7 +1406,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     fontSize: '14px',
     fontWeight: 700,
     cursor: 'pointer',
-    boxShadow: '0 2px 4px rgba(15, 23, 42, 0.25)'
+    boxShadow: '0 2px 4px rgba(15, 23, 42, 0.25)',
   },
   outputCard: {
     marginTop: '20px',
@@ -1402,7 +1414,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     border: '1px solid #cbd5e1',
     borderRadius: '8px',
     overflow: 'hidden',
-    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)'
+    boxShadow: '0 4px 12px rgba(15, 23, 42, 0.08)',
   },
   outputHeader: {
     display: 'flex',
@@ -1413,7 +1425,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     borderBottom: '1px solid #cbd5e1',
     fontSize: '12px',
     fontWeight: 700,
-    color: '#334155'
+    color: '#334155',
   },
   outputBadge: {
     backgroundColor: '#dcfce7',
@@ -1421,7 +1433,7 @@ const simStyles: Record<string, React.CSSProperties> = {
     padding: '3px 8px',
     borderRadius: '9999px',
     fontSize: '11px',
-    fontWeight: 700
+    fontWeight: 700,
   },
   outputPreviewImg: {
     display: 'block',
@@ -1429,6 +1441,6 @@ const simStyles: Record<string, React.CSSProperties> = {
     maxWidth: '620px',
     margin: '16px auto',
     border: '1px solid #94a3b8',
-    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.12)'
-  }
+    boxShadow: '0 2px 8px rgba(0, 0, 0, 0.12)',
+  },
 };
