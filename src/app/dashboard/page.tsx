@@ -18,11 +18,29 @@ import {
   ArrowUpRight,
   FolderKanban,
   ChevronDown,
+  Share2,
+  Copy,
+  Check,
+  X,
+  Building2,
 } from 'lucide-react';
 import { db, listTenantExams, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
 import { getActiveTenantId } from '@/lib/tenant';
 import { examviaSyncEngine } from '@/lib/syncEngine';
 import LogOutButton from '@/components/LogOutButton';
+
+function buildOnlineExamUrl(examId: string, tenantId: string): string {
+  const path = `/exams/${encodeURIComponent(examId)}/take`;
+  const params = new URLSearchParams();
+  if (tenantId) params.set('tenant', tenantId);
+  const query = params.toString();
+  const fullPath = query ? `${path}?${query}` : path;
+
+  if (typeof window !== 'undefined') {
+    return `${window.location.origin}${fullPath}`;
+  }
+  return fullPath;
+}
 
 export default function DashboardPage() {
   const router = useRouter();
@@ -37,6 +55,10 @@ export default function DashboardPage() {
   // Exam Selector Dropdown State
   const [isExamMenuOpen, setIsExamMenuOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement | null>(null);
+
+  // Share Link Modal State (Online CBT exams)
+  const [shareExam, setShareExam] = useState<LocalExam | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   const refreshFromLocalDb = useCallback(async () => {
     const activeTenantId = getActiveTenantId();
@@ -169,6 +191,36 @@ export default function DashboardPage() {
     router.push(`/dashboard/${encodeURIComponent(examId)}`);
   };
 
+  const openShareModal = (exam: LocalExam) => {
+    setCopiedLink(false);
+    setShareExam(exam);
+  };
+
+  const handleCopyShareLink = async () => {
+    if (!shareExam?.id) return;
+    const activeTenantId = getActiveTenantId((shareExam as any).tenantId);
+    const link = buildOnlineExamUrl(shareExam.id, activeTenantId);
+
+    try {
+      await navigator.clipboard.writeText(link);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      // Fallback for restricted clipboard contexts
+      setCopiedLink(false);
+    }
+  };
+
+  const activeShareUrl = shareExam?.id
+    ? buildOnlineExamUrl(shareExam.id, getActiveTenantId((shareExam as any).tenantId))
+    : '';
+
+  const whatsappShareUrl = shareExam
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `Join the online exam "${shareExam.examTitle}" (${shareExam.id}) on Examvia:\n${activeShareUrl}`
+      )}`
+    : '#';
+
   return (
     <div className="max-w-7xl mx-auto px-3 sm:px-6 md:px-8 py-4 sm:py-6 md:py-8 space-y-6 sm:space-y-8 bg-gradient-to-br from-slate-50 via-slate-100/50 to-indigo-50/20 min-h-screen font-sans overflow-x-hidden">
       {/* Top Header */}
@@ -178,7 +230,7 @@ export default function DashboardPage() {
             <Sparkles size={11} /> Examvia Assessment Hub
           </div>
           <h1 className="text-2xl sm:text-3xl md:text-4xl font-black text-slate-900 tracking-tight">
-            Evaluation & Dashboard
+            Evaluation &amp; Dashboard
           </h1>
           <p className="text-xs font-medium text-slate-500">
             Select any exam blueprint below to manage rosters, scan OMR sheets, or view results.
@@ -219,6 +271,14 @@ export default function DashboardPage() {
               </>
             )}
           </button>
+
+          {/* Institute Profile / Branding Link */}
+          <Link
+            href="/dashboard/profile"
+            className="flex items-center justify-center gap-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-200 px-3 py-2 rounded-xl text-[11px] font-black uppercase tracking-wider transition-all"
+          >
+            <Building2 size={13} /> Profile
+          </Link>
 
           {/* Create Blueprint CTA */}
           <Link
@@ -370,7 +430,7 @@ export default function DashboardPage() {
           <div>
             <h2 className="text-lg sm:text-xl font-black text-slate-900">All Exams Registry</h2>
             <p className="text-xs font-medium text-slate-500 mt-1">
-              Click any exam to open its dedicated workspace, attendance matrix, and OMR tools.
+              Click any exam to open its dedicated workspace, attendance matrix, or share online links.
             </p>
           </div>
           <span className="text-[11px] font-mono font-bold text-slate-700 bg-slate-100 px-3 py-1.5 rounded-xl border border-slate-200/80">
@@ -402,12 +462,11 @@ export default function DashboardPage() {
               {exams.map((exam) => {
                 const stats = getExamRosterStats(exam.id);
                 return (
-                  <Link
+                  <div
                     key={exam.id}
-                    href={`/dashboard/${exam.id}`}
-                    className="block p-4 space-y-3 bg-white hover:bg-indigo-50/30 transition"
+                    className="p-4 space-y-3 bg-white hover:bg-indigo-50/30 transition"
                   >
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-2">
                       <span
                         className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg font-black text-[10px] uppercase tracking-wider ${
                           exam.examMode === 'offline'
@@ -422,16 +481,33 @@ export default function DashboardPage() {
                         )}
                         {exam.examMode}
                       </span>
-                      <span className="inline-flex items-center gap-1 text-indigo-600 font-black text-[11px]">
-                        Open Workspace <ArrowUpRight size={13} />
-                      </span>
+
+                      <div className="flex items-center gap-2">
+                        {exam.examMode === 'online' && (
+                          <button
+                            type="button"
+                            onClick={() => openShareModal(exam)}
+                            className="inline-flex items-center gap-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 px-2.5 py-1 rounded-lg font-black text-[10px] cursor-pointer"
+                          >
+                            <Share2 size={11} /> Share Link
+                          </button>
+                        )}
+                        <Link
+                          href={`/dashboard/${exam.id}`}
+                          className="inline-flex items-center gap-1 text-indigo-600 font-black text-[11px]"
+                        >
+                          Open <ArrowUpRight size={13} />
+                        </Link>
+                      </div>
                     </div>
-                    <div>
+
+                    <Link href={`/dashboard/${exam.id}`} className="block">
                       <h4 className="font-black text-slate-900 text-sm">{exam.examTitle}</h4>
                       <span className="font-mono text-[10px] text-slate-400 font-bold block mt-0.5">
                         ID: {exam.id}
                       </span>
-                    </div>
+                    </Link>
+
                     <div className="grid grid-cols-2 gap-2 text-xs">
                       <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-100">
                         <span className="text-[10px] text-slate-400 uppercase font-black block">
@@ -450,7 +526,7 @@ export default function DashboardPage() {
                         </span>
                       </div>
                     </div>
-                  </Link>
+                  </div>
                 );
               })}
             </div>
@@ -460,7 +536,7 @@ export default function DashboardPage() {
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="bg-slate-50/80 text-slate-400 uppercase font-black tracking-wider border-b border-slate-200 text-[10px]">
-                    <th className="p-4 sm:p-5">Exam Title & ID</th>
+                    <th className="p-4 sm:p-5">Exam Title &amp; ID</th>
                     <th className="p-4 sm:p-5">Mode</th>
                     <th className="p-4 sm:p-5">Sync Status</th>
                     <th className="p-4 sm:p-5">Candidates</th>
@@ -529,12 +605,23 @@ export default function DashboardPage() {
                           {stats.passPct}
                         </td>
                         <td className="p-4 sm:p-5 text-right">
-                          <Link
-                            href={`/dashboard/${exam.id}`}
-                            className="inline-flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3.5 py-2 rounded-xl font-black text-xs transition"
-                          >
-                            Open <ArrowUpRight size={14} />
-                          </Link>
+                          <div className="inline-flex items-center gap-2 justify-end">
+                            {exam.examMode === 'online' && (
+                              <button
+                                type="button"
+                                onClick={() => openShareModal(exam)}
+                                className="inline-flex items-center gap-1 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 px-3 py-2 rounded-xl font-black text-xs transition cursor-pointer"
+                              >
+                                <Share2 size={13} /> Share Link
+                              </button>
+                            )}
+                            <Link
+                              href={`/dashboard/${exam.id}`}
+                              className="inline-flex items-center gap-1 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 px-3.5 py-2 rounded-xl font-black text-xs transition"
+                            >
+                              Open <ArrowUpRight size={14} />
+                            </Link>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -545,6 +632,78 @@ export default function DashboardPage() {
           </>
         )}
       </div>
+
+      {/* Online Exam Share Modal */}
+      {shareExam && (
+        <div className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-lg">
+                  <Laptop size={11} /> Online Exam Link
+                </span>
+                <h3 className="text-lg font-black text-slate-900 mt-1.5">
+                  {shareExam.examTitle}
+                </h3>
+                <p className="text-[11px] font-mono text-slate-400">{shareExam.id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShareExam(null)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close share dialog"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="share-exam-url"
+                className="block text-[10px] font-black uppercase tracking-wider text-slate-500"
+              >
+                Candidate CBT URL
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="share-exam-url"
+                  type="text"
+                  readOnly
+                  value={activeShareUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={handleCopyShareLink}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer shrink-0"
+                >
+                  {copiedLink ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedLink ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <a
+                href={whatsappShareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black"
+              >
+                <Share2 size={13} /> Share on WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => setShareExam(null)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-black cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

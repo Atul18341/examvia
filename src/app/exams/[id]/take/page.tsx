@@ -1,10 +1,9 @@
-
 'use client';
 
 import React, { useState, useEffect } from 'react';
-import { useParams, useRouter } from 'next/navigation';
+import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import { getTenantExam } from '@/lib/db';
-import { getActiveTenantId } from '@/lib/tenant';
+import { getActiveTenantId, setActiveTenantId } from '@/lib/tenant';
 import ExamInstructions from '@/components/ExamInstructions';
 import { useProctoring } from '@/hooks/useProctoring';
 import { shuffleExamData, type QuestionItem } from '@/utils/examShuffle';
@@ -20,14 +19,59 @@ import {
   Camera,
 } from 'lucide-react';
 
+function isAllowedAdminFromDashboard(searchParams: URLSearchParams): boolean {
+  if (typeof window === 'undefined') return false;
+
+  // 1. Explicit preview/admin flag when navigating from /dashboard or /dashboard/[examId]
+  const fromParam = (searchParams.get('from') || '').toLowerCase();
+  const previewParam = (searchParams.get('preview') || '').toLowerCase();
+  const isFromDashboardFlag = fromParam === 'dashboard' || previewParam === 'admin';
+
+  // 2. Same-origin referrer check for navigations directly from /dashboard
+  let cameFromDashboardReferrer = false;
+  try {
+    if (document.referrer) {
+      const refUrl = new URL(document.referrer);
+      cameFromDashboardReferrer =
+        refUrl.origin === window.location.origin && refUrl.pathname.startsWith('/dashboard');
+    }
+  } catch {
+    cameFromDashboardReferrer = false;
+  }
+
+  return isFromDashboardFlag || cameFromDashboardReferrer;
+}
+
+function hasValidStudentSession(examId: string, activeTenantId: string): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const raw = window.sessionStorage.getItem('examvia_student_session');
+    if (!raw) return false;
+    const session = JSON.parse(raw);
+    if (!session?.rollNo) return false;
+    if (session.tenantId && activeTenantId && session.tenantId !== activeTenantId) {
+      return false;
+    }
+    if (session.examId && examId && session.examId !== examId) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export default function TakeExamPage() {
   const params = useParams();
+  const searchParams = useSearchParams();
   const examId = (params?.id as string) || '';
   const router = useRouter();
 
   const [exam, setExam] = useState<any | null>(null);
   const [questions, setQuestions] = useState<QuestionItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isAuthorized, setIsAuthorized] = useState(false);
+  const [isAdminPreview, setIsAdminPreview] = useState(false);
   const [submitting, setSubmitting] = useState(false);
 
   const [hasStarted, setHasStarted] = useState(false);
@@ -52,7 +96,7 @@ export default function TakeExamPage() {
     }
 
     setTimeout(() => {
-      router.push('/dashboard');
+      router.push(isAdminPreview ? '/dashboard' : '/student-login');
     }, 4000);
   };
 
@@ -73,11 +117,39 @@ export default function TakeExamPage() {
     onTerminate: handleTermination,
   });
 
-  // Load tenant-scoped exam and apply shuffling utilities on mount
+  // 1. Access guard: allow valid student session OR admin arriving from /dashboard
   useEffect(() => {
+    if (!examId) return;
+
+    const queryTenant = (searchParams.get('tenant') || '').trim();
+    if (queryTenant) {
+      setActiveTenantId(queryTenant);
+    }
+    const activeTenantId = queryTenant || getActiveTenantId();
+
+    const adminAllowed = isAllowedAdminFromDashboard(searchParams);
+    const studentAllowed = hasValidStudentSession(examId, activeTenantId);
+
+    if (!adminAllowed && !studentAllowed) {
+      const loginParams = new URLSearchParams();
+      loginParams.set('examId', examId);
+      if (activeTenantId) loginParams.set('tenant', activeTenantId);
+      router.replace(`/student-login?${loginParams.toString()}`);
+      return;
+    }
+
+    setIsAdminPreview(adminAllowed && !studentAllowed);
+    setIsAuthorized(true);
+  }, [examId, searchParams, router]);
+
+  // 2. Load tenant-scoped exam and apply shuffling utilities only after authorization passes
+  useEffect(() => {
+    if (!isAuthorized || !examId) return;
+
     async function fetchExamData() {
       try {
-        const activeTenantId = getActiveTenantId();
+        const queryTenant = (searchParams.get('tenant') || '').trim();
+        const activeTenantId = queryTenant || getActiveTenantId();
         const record = await getTenantExam(activeTenantId, examId);
         if (record) {
           setExam(record);
@@ -136,8 +208,8 @@ export default function TakeExamPage() {
       }
     }
 
-    if (examId) fetchExamData();
-  }, [examId]);
+    fetchExamData();
+  }, [isAuthorized, examId, searchParams]);
 
   const startSecureExam = async () => {
     try {
@@ -201,7 +273,7 @@ export default function TakeExamPage() {
       setTimeUpModal(true);
     } else {
       alert(`Exam submitted successfully! Integrity Score: ${integrityScore}%`);
-      router.push('/dashboard');
+      router.push(isAdminPreview ? '/dashboard' : '/student-login');
     }
     setSubmitting(false);
   };
@@ -231,11 +303,15 @@ export default function TakeExamPage() {
     return `${String(mins).padStart(2, '0')}:${String(remainingSecs).padStart(2, '0')}`;
   };
 
-  if (loading) {
+  if (!isAuthorized || loading) {
     return (
       <div className="flex justify-center items-center min-h-screen bg-slate-50 text-slate-600 gap-3">
         <div className="w-8 h-8 rounded-full border-4 border-indigo-600 border-t-transparent animate-spin"></div>
-        <span className="text-sm font-bold tracking-wide">Initializing Secure AI Proctoring Environment...</span>
+        <span className="text-sm font-bold tracking-wide">
+          {isAuthorized
+            ? 'Initializing Secure AI Proctoring Environment...'
+            : 'Verifying exam access...'}
+        </span>
       </div>
     );
   }
@@ -246,10 +322,10 @@ export default function TakeExamPage() {
         <h1 className="text-xl font-black">Assessment Not Found</h1>
         <p className="text-sm text-slate-500">The requested exam session is unavailable.</p>
         <button
-          onClick={() => router.push('/dashboard')}
+          onClick={() => router.push(isAdminPreview ? '/dashboard' : '/student-login')}
           className="px-5 py-2.5 bg-slate-900 text-white rounded-2xl text-xs font-black uppercase tracking-wider cursor-pointer"
         >
-          Return to Dashboard
+          {isAdminPreview ? 'Return to Dashboard' : 'Back to Student Login'}
         </button>
       </div>
     );
@@ -278,6 +354,7 @@ export default function TakeExamPage() {
           <div>
             <span className="text-[10px] font-black uppercase tracking-widest text-indigo-600 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-100 flex items-center gap-1.5 w-fit">
               <Camera size={12} /> MediaPipe AI Proctored Mode
+              {isAdminPreview ? ' • Admin Preview' : ''}
             </span>
             <h1 className="text-base sm:text-xl font-black text-slate-900 tracking-tight mt-1">{exam.examTitle}</h1>
           </div>
@@ -439,7 +516,7 @@ export default function TakeExamPage() {
                 : 'Your integrity score dropped to 0% due to multiple security infractions.'}
             </p>
             <div className="pt-2 text-[11px] font-bold text-indigo-600 tracking-wide uppercase animate-pulse">
-              Redirecting to Dashboard...
+              Redirecting...
             </div>
           </div>
         </div>

@@ -31,6 +31,11 @@ import {
   Upload,
   Search,
   ArrowUpDown,
+  Share2,
+  Copy,
+  Check,
+  Laptop,
+  Play,
 } from 'lucide-react';
 import { db, getTenantExam, LocalExam, StudentRecord as DbStudentRecord } from '@/lib/db';
 import { getActiveTenantId } from '@/lib/tenant';
@@ -55,6 +60,31 @@ interface EditingStudentDraft {
 
 type AttendanceFilter = 'all' | 'present_scanned' | 'present_unscanned' | 'absent';
 type SortByMode = 'roll_asc' | 'marks_desc' | 'marks_asc';
+
+function isOnlineExamMode(examMode?: string | null): boolean {
+  return String(examMode ?? '').trim().toLowerCase() === 'online';
+}
+
+function buildOnlineExamUrl(
+  examId: string,
+  tenantId: string,
+  options?: { adminPreview?: boolean; includeOrigin?: boolean }
+): string {
+  const path = `/exams/${encodeURIComponent(examId)}/take`;
+  const params = new URLSearchParams();
+  if (tenantId) params.set('tenant', tenantId);
+  if (options?.adminPreview) {
+    params.set('from', 'dashboard');
+    params.set('preview', 'admin');
+  }
+  const query = params.toString();
+  const fullPath = query ? `${path}?${query}` : path;
+
+  if (options?.includeOrigin && typeof window !== 'undefined') {
+    return `${window.location.origin}${fullPath}`;
+  }
+  return fullPath;
+}
 
 function compareRollNoAsc(a: string, b: string): number {
   return a.trim().localeCompare(b.trim(), undefined, {
@@ -108,6 +138,10 @@ export default function ExamDashboardPage() {
   // Sync States
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Share Modal State
+  const [isShareOpen, setIsShareOpen] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
 
   // Modals
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -205,8 +239,37 @@ export default function ExamDashboardPage() {
     };
   }, [examId, loadExamData]);
 
-  const isOfflineMode = exam?.examMode === 'offline';
-  const isOnlineMode = exam?.examMode === 'online';
+  const isOfflineMode = !isOnlineExamMode(exam?.examMode);
+  const isOnlineMode = isOnlineExamMode(exam?.examMode);
+
+  const activeTenantIdForExam = exam?.id
+    ? getActiveTenantId((exam as any)?.tenantId)
+    : getActiveTenantId();
+
+  const activeShareUrl = exam?.id
+    ? buildOnlineExamUrl(exam.id, activeTenantIdForExam, { includeOrigin: true })
+    : '';
+
+  const testExamHref = exam?.id
+    ? buildOnlineExamUrl(exam.id, activeTenantIdForExam, { adminPreview: true })
+    : '#';
+
+  const whatsappShareUrl = exam
+    ? `https://wa.me/?text=${encodeURIComponent(
+        `Join the online exam "${exam.examTitle}" (${exam.id}) on Examvia:\n${activeShareUrl}`
+      )}`
+    : '#';
+
+  const handleCopyShareLink = async () => {
+    if (!activeShareUrl) return;
+    try {
+      await navigator.clipboard.writeText(activeShareUrl);
+      setCopiedLink(true);
+      setTimeout(() => setCopiedLink(false), 2000);
+    } catch {
+      setCopiedLink(false);
+    }
+  };
 
   const appearedCount = useMemo(
     () => students.filter((s) => s.checkedIn).length,
@@ -398,7 +461,6 @@ export default function ExamDashboardPage() {
     }
   };
 
-  // Download currently filtered & sorted candidate list as CSV
   const handleDownloadFilteredList = () => {
     if (filteredStudents.length === 0) return;
 
@@ -853,6 +915,27 @@ export default function ExamDashboardPage() {
             )}
           </button>
 
+          {isOnlineMode && (
+            <>
+              <Link
+                href={testExamHref}
+                className="flex items-center justify-center gap-1 bg-violet-600 hover:bg-violet-700 text-white px-3 py-2 rounded-xl font-black uppercase tracking-wider shadow-2xs text-[11px]"
+              >
+                <Play size={11} /> Test Exam
+              </Link>
+              <button
+                type="button"
+                onClick={() => {
+                  setCopiedLink(false);
+                  setIsShareOpen(true);
+                }}
+                className="flex items-center justify-center gap-1 bg-blue-600 hover:bg-blue-700 text-white px-3 py-2 rounded-xl font-black uppercase tracking-wider shadow-2xs text-[11px] cursor-pointer"
+              >
+                <Share2 size={11} /> Share Link
+              </button>
+            </>
+          )}
+
           <Link
             href={`/exams/${exam.id}/question-paper`}
             className="flex items-center justify-center gap-1 bg-indigo-600 hover:bg-indigo-700 text-white px-3 py-2 rounded-xl font-black uppercase tracking-wider shadow-2xs text-[11px]"
@@ -973,7 +1056,7 @@ export default function ExamDashboardPage() {
           <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
             <div>
               <h2 className="text-lg sm:text-xl font-black text-slate-900">
-                Candidate Roster & Evaluation Matrix
+                Candidate Roster &amp; Evaluation Matrix
               </h2>
               <p className="text-xs font-medium text-slate-500 mt-1">
                 Manage attendance, OMR scanning results, and evaluation status for {exam.examTitle}.
@@ -1199,7 +1282,7 @@ export default function ExamDashboardPage() {
                       : 'Marks Scored'}
                   </th>
                   <th className="p-4 sm:p-5">Status</th>
-                  <th className="p-4 sm:p-5 text-right">OMR & Actions</th>
+                  <th className="p-4 sm:p-5 text-right">OMR &amp; Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-slate-700 font-medium">
@@ -1311,6 +1394,76 @@ export default function ExamDashboardPage() {
           </div>
         )}
       </div>
+
+      {/* Share Exam Link Modal (Online CBT) */}
+      {isShareOpen && (
+        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 max-w-md w-full p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <span className="inline-flex items-center gap-1 text-[10px] font-black uppercase tracking-wider text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-lg">
+                  <Laptop size={11} /> Online Exam Link
+                </span>
+                <h3 className="text-lg font-black text-slate-900 mt-1.5">{exam.examTitle}</h3>
+                <p className="text-[11px] font-mono text-slate-400">{exam.id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsShareOpen(false)}
+                className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="Close share dialog"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="workspace-share-url"
+                className="block text-[10px] font-black uppercase tracking-wider text-slate-500"
+              >
+                Candidate CBT URL
+              </label>
+              <div className="flex items-center gap-2">
+                <input
+                  id="workspace-share-url"
+                  type="text"
+                  readOnly
+                  value={activeShareUrl}
+                  onFocus={(e) => e.currentTarget.select()}
+                  className="flex-1 px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-mono text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={handleCopyShareLink}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer shrink-0"
+                >
+                  {copiedLink ? <Check size={14} /> : <Copy size={14} />}
+                  {copiedLink ? 'Copied' : 'Copy'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <a
+                href={whatsappShareUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black"
+              >
+                <Share2 size={13} /> Share on WhatsApp
+              </a>
+              <button
+                type="button"
+                onClick={() => setIsShareOpen(false)}
+                className="px-4 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-black cursor-pointer"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Edit Student Record Modal */}
       {editingStudent && (
